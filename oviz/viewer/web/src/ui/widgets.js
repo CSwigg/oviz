@@ -3,7 +3,7 @@
 //
 // A plugin registers a widget with `ui.widgets.register(def)`:
 //   { id, title, icon, description, size: {w, h}, minSize: {w, h},
-//     available: () => bool,
+//     available: () => bool, quiet (no title bar: a talk's plots), kind,
 //     mount: (panel) => ({ onOpen, onClose, onResize(w, h), capture, apply, destroy }) }
 // `panel` is { id, el, head, body, host, setTitle(text), addHeadButton(node), close() }.
 // Panels open lazily, can be dragged by their title and resized from the
@@ -15,6 +15,8 @@ import { h, iconButton } from "./dom.js";
 import { clamp } from "../core/math.js";
 
 const GAP = 12;
+
+const hasFractions = (r) => !!r && [r.fx, r.fy, r.fw, r.fh].every((v) => v != null && v !== "" && Number.isFinite(Number(v)));
 
 export class WidgetHost {
   constructor(ui) {
@@ -58,14 +60,21 @@ export class WidgetHost {
     return this.isOpen(id) ? this.close(id) : this.open(id);
   }
 
-  open(id, { rect, state } = {}) {
+  open(id, { rect, state, fromSlide = false } = {}) {
     const def = this.defs.get(id);
     if (!def || (def.available && !def.available())) return null;
     let p = this.panels.get(id);
     if (!p) p = this.build(def);
+    // A panel a slide opened shows with its slide (presenting, or editing its words); one opened by hand always shows.
+    if (fromSlide) p.el.dataset.slide = "true";
+    else delete p.el.dataset.slide;
     // Phones show one sheet at a time.
     if (this.ui.narrow) for (const other of this.panels.values()) if (other !== p && other.open) this.close(other.def.id);
-    if (rect) p.rect = { ...p.rect, ...rect };
+    if (rect) {
+      p.rect = { ...p.rect, ...this.fromFractions(rect) };
+      // A panel placed by fractions (a saved view's) keeps its share of the window when it resizes.
+      p.frac = hasFractions(rect) ? { fx: +rect.fx, fy: +rect.fy, fw: +rect.fw, fh: +rect.fh } : null;
+    }
     this.place(p);
     p.open = true;
     p.el.dataset.open = "true";
@@ -81,6 +90,8 @@ export class WidgetHost {
   close(id) {
     const p = this.panels.get(id);
     if (!p || !p.open) return;
+    // A menu opened from the panel goes with it.
+    if (this.ui._menu && p.el.contains(this.ui._menu.anchor)) this.ui.closeMenu();
     p.open = false;
     p.el.dataset.open = "false";
     p.ctl.onClose?.();
@@ -99,11 +110,14 @@ export class WidgetHost {
     const body = h("div", { class: "ov-widget-body" });
     const grip = h("span", { class: "ov-widget-grip", "aria-hidden": "true" });
     const el = h("section", { class: "ov-panel ov-widget ov-glass ov-chrome", "data-open": "false", "data-widget": def.id, "aria-label": def.title }, head, body, grip);
+    // Quiet panels (a talk's plots) drop the title bar; `kind` lets styles tell pictures from plots.
+    if (def.quiet) el.dataset.quiet = "true";
+    if (def.kind) el.dataset.kind = def.kind;
     this.layer.append(el);
     const size = def.size || { w: 380, h: 300 };
     const n = this.panels.size;
     const rect = { x: null, y: null, w: size.w, h: size.h, cascade: n };
-    const p = { def, el, head, body, rect, open: false, ctl: null };
+    const p = { def, el, head, body, rect, open: false, ctl: null, frac: null };
     const panel = {
       id: def.id, el, head, body, host: this,
       setTitle: (text) => { title.textContent = text; },
@@ -145,8 +159,26 @@ export class WidgetHost {
     Object.assign(p.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
   }
 
+  /** A rect given as fractions of the stage ({fx, fy, fw, fh}, 0…1) in CSS px; px rects pass through. */
+  fromFractions(rect) {
+    const out = { ...rect };
+    if (hasFractions(rect)) {
+      const b = this.bounds();
+      out.x = Number(rect.fx) * b.w;
+      out.y = Number(rect.fy) * b.h;
+      out.w = Number(rect.fw) * b.w;
+      out.h = Number(rect.fh) * b.h;
+    }
+    delete out.fx; delete out.fy; delete out.fw; delete out.fh;
+    return out;
+  }
+
   fitAll() {
-    for (const p of this.panels.values()) if (p.open) this.place(p);
+    for (const p of this.panels.values()) {
+      if (!p.open) continue;
+      if (p.frac) p.rect = { ...p.rect, ...this.fromFractions(p.frac) };
+      this.place(p);
+    }
   }
 
   resized(p) {
@@ -166,6 +198,7 @@ export class WidgetHost {
       if (!start) return;
       p.rect.x = start.rx + e.clientX - start.x;
       p.rect.y = start.ry + e.clientY - start.y;
+      p.frac = null;
       this.place(p);
     });
     const end = () => { start = null; delete p.el.dataset.dragging; };
@@ -186,6 +219,7 @@ export class WidgetHost {
       if (!start) return;
       p.rect.w = start.w + e.clientX - start.x;
       p.rect.h = start.h + e.clientY - start.y;
+      p.frac = null;
       this.place(p);
     });
     const end = () => { start = null; delete p.el.dataset.dragging; };
@@ -222,7 +256,10 @@ export class WidgetHost {
     for (const [id, p] of this.panels) {
       if (!p.open) continue;
       const { x, y, w, h: hh } = p.rect;
-      open[id] = { rect: { x, y, w, h: hh }, state: p.ctl.capture ? p.ctl.capture() : null };
+      // Fractions too, so the view opens the panel in the same place on another screen.
+      const b = this.bounds();
+      const f = (v, d) => Math.round((v / Math.max(d, 1)) * 10000) / 10000;
+      open[id] = { rect: { x, y, w, h: hh, fx: f(x, b.w), fy: f(y, b.h), fw: f(w, b.w), fh: f(hh, b.h) }, state: p.ctl.capture ? p.ctl.capture() : null };
     }
     return Object.keys(open).length ? { open } : null;
   }
@@ -232,7 +269,7 @@ export class WidgetHost {
     for (const [id, p] of this.panels) if (p.open && !want[id]) this.close(id);
     for (const [id, w] of Object.entries(want)) {
       const rect = w?.rect && typeof w.rect === "object" ? w.rect : undefined;
-      this.open(id, { rect, state: w?.state ?? null });
+      this.open(id, { rect, state: w?.state ?? null, fromSlide: true });
     }
   }
 }

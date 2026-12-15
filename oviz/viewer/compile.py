@@ -1220,6 +1220,147 @@ def _compile_flow(builder: BundleBuilder, flow: dict[str, Any], colormaps: _Colo
 
 
 # ---------------------------------------------------------------------------
+# Curved 3D meshes / sheets (see oviz.viewer.mesh)
+
+
+def _compile_mesh(
+    builder: BundleBuilder,
+    mesh: dict[str, Any],
+    colormaps: _ColormapRegistry,
+    index: int,
+    *,
+    image_centers: dict[str, np.ndarray],
+    times: np.ndarray,
+    world_gc: list[float],
+    co_rotation: float,
+) -> dict[str, Any] | None:
+    """Compile a curved 3D mesh entry (``spec["meshes"]``) into a viewer trace."""
+
+    positions = np.asarray(mesh.get("positions"), dtype=np.float64).reshape(-1, 3)
+    V = len(positions)
+    indices = np.asarray(mesh.get("indices"), dtype=np.uint32).ravel()
+    if V < 3 or indices.size < 3 or (indices.size % 3) != 0:
+        return None
+    if int(indices.max()) >= V:
+        raise CompileError(f"mesh {mesh.get('key')!r}: index out of bounds ({int(indices.max())} >= {V})")
+
+    normals_raw = mesh.get("normals")
+    if normals_raw is None:
+        # Compute area-weighted smooth vertex normals from triangles.
+        tri = indices.reshape(-1, 3)
+        p0, p1, p2 = positions[tri[:, 0]], positions[tri[:, 1]], positions[tri[:, 2]]
+        fn = np.cross(p1 - p0, p2 - p0)
+        normals = np.zeros_like(positions)
+        np.add.at(normals, tri[:, 0], fn)
+        np.add.at(normals, tri[:, 1], fn)
+        np.add.at(normals, tri[:, 2], fn)
+    else:
+        normals = np.asarray(normals_raw, dtype=np.float64).reshape(-1, 3)
+        if len(normals) != V:
+            raise CompileError(f"mesh {mesh.get('key')!r}: normals count {len(normals)} != {V}")
+    nlen = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.where(nlen > 1e-12, normals / np.maximum(nlen, 1e-12), np.array([[0.0, 0.0, 1.0]]))
+
+    def col1(name: str, default: float) -> np.ndarray:
+        vals = mesh.get(name)
+        if vals is None:
+            return np.full(V, default, dtype=np.float64)
+        arr = np.asarray(vals, dtype=np.float64).ravel()
+        if arr.size != V:
+            raise CompileError(f"mesh {mesh.get('key')!r}: column {name!r} has {arr.size} values for {V} vertices")
+        return np.nan_to_num(arr, nan=default)
+
+    uv_raw = mesh.get("uv")
+    if uv_raw is None:
+        uv = np.zeros((V, 2), dtype=np.float64)
+    else:
+        uv = np.asarray(uv_raw, dtype=np.float64).reshape(-1, 2)
+        if len(uv) != V:
+            raise CompileError(f"mesh {mesh.get('key')!r}: uv count {len(uv)} != {V}")
+        uv = np.nan_to_num(uv, nan=0.0)
+
+    values = col1("values", 0.0)
+    edge = np.clip(col1("edge", 1.0), 0.0, 1.0)
+    attr = np.column_stack([values, uv[:, 0], uv[:, 1], edge])
+
+    key = str(mesh.get("key") or f"mesh-{index}")
+    cmap_name = colormaps.add(mesh.get("colormap") or {}) if isinstance(mesh.get("colormap"), dict) else ""
+    color = mesh.get("color")
+    legend = css_hex(mesh.get("legend_color") or color or "#68a8d8")
+    lo, hi = (list(mesh.get("value_range") or [-1000.0, 1000.0]) + [1000.0])[:2]
+    grid_sp = (list(mesh.get("grid_spacing") or [2.0, 30.0, 250.0]) + [0.0, 0.0, 0.0])[:3]
+    pivot = _xyz(mesh.get("pivot")) or list(world_gc)
+
+    center_blob = None
+    centers_raw = mesh.get("centers")
+    if centers_raw is not None:
+        carr = np.asarray(centers_raw, dtype=np.float64).reshape(-1, 3)
+        if len(carr) == len(times):
+            center_blob = builder.array(np.nan_to_num(carr, nan=0.0), "f32", hint=f"{key}-mesh-center", priority=CRITICAL)
+    elif mesh.get("follow_galactic_center"):
+        gc_track = image_centers.get("galaxy-image-overlay")
+        if gc_track is not None and len(gc_track) == len(times) and not np.all(np.isnan(gc_track)):
+            filled = gc_track.copy()
+            last = None
+            for i in range(len(filled)):
+                if np.all(np.isfinite(filled[i])):
+                    last = filled[i]
+                elif last is not None:
+                    filled[i] = last
+            filled[np.isnan(filled)] = 0.0
+            center_blob = builder.array(filled, "f32", hint=f"{key}-mesh-center", priority=CRITICAL)
+        elif abs(co_rotation) > 1e-12:
+            r0 = math.hypot(pivot[0], pivot[1])
+            ang0 = math.atan2(pivot[1], pivot[0])
+            ang = ang0 - co_rotation * times
+            track = np.column_stack([r0 * np.cos(ang), r0 * np.sin(ang), np.full_like(times, pivot[2])])
+            center_blob = builder.array(track, "f32", hint=f"{key}-mesh-center", priority=CRITICAL)
+
+    finite = positions[np.all(np.isfinite(positions), axis=1)]
+    return {
+        "key": key,
+        "name": str(mesh.get("name") or key),
+        "description": str(mesh.get("description") or ""),
+        "showInLegend": bool(mesh.get("show_in_legend", True)),
+        "legendColor": legend,
+        "color": css_hex(color) if color else legend,
+        "opacity": _num(mesh.get("opacity"), 0.34),
+        "pointSize": 0.0,
+        "symbol": "circle",
+        "sizeByStarsDefault": False,
+        "hasStars": False,
+        "pickable": False,
+        "skyHidden": bool(mesh.get("hide_in_sky", True)),
+        **({"presentDayOnly": True} if mesh.get("present_day_only") else {}),
+        "mesh": {
+            "vertices": int(V),
+            "triangles": int(indices.size // 3),
+            "position": {"blob": builder.array(positions, "f32", hint=f"{key}-mesh-pos", priority=CRITICAL)},
+            "normal": {"blob": builder.array(normals, "f32", hint=f"{key}-mesh-norm", priority=CRITICAL)},
+            "attr": {"blob": builder.array(attr, "f32", hint=f"{key}-mesh-attr", priority=CRITICAL)},
+            "indices": {"blob": builder.array(indices, "u32", hint=f"{key}-mesh-idx", priority=CRITICAL)},
+            **({"center": {"blob": center_blob}} if center_blob is not None else {}),
+            "pivot": [float(v) for v in pivot],
+            "precessionRate": _num(mesh.get("precession_rate_rad_per_myr"), 0.0),
+            "precessionKmsKpc": _num(mesh.get("precession_rate_kms_kpc"), 0.0),
+            "precessDefault": bool(mesh.get("precess_default", False)),
+            "colormap": cmap_name or None,
+            "fixedColor": bool(color),
+            "valueRange": [_num(lo, -1000.0), _num(hi, 1000.0)],
+            "colorLabel": str(mesh.get("color_label") or "z_warp"),
+            "unit": str(mesh.get("unit") or "pc"),
+            "gridOpacity": _num(mesh.get("grid_opacity"), 0.45),
+            "contourOpacity": _num(mesh.get("contour_opacity"), 0.50),
+            "gridSpacing": [_num(grid_sp[0], 0.0), _num(grid_sp[1], 0.0), _num(grid_sp[2], 0.0)],
+            "solarRadiusKpc": _num(mesh.get("solar_radius_kpc"), 8.122),
+            "warpOnsetKpc": _num(mesh.get("warp_onset_kpc"), 7.72),
+            "bounds": [finite.min(axis=0).tolist(), finite.max(axis=0).tolist()] if len(finite) else None,
+            "summary": _clean_json(_strip_heavy(mesh.get("summary") or {})),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Top level
 
 
@@ -1381,6 +1522,9 @@ def compile_scene_spec(spec: dict[str, Any], *, compress_level: int = 9) -> Bund
             "fadeStartScalePc": _num(plane.get("fade_start_scale_bar_pc"), 0.0),
             "renderOrder": _num(plane.get("render_order"), -20.0),
         }
+        if plane.get("visible") is False:
+            # Shown only by a State (or a slide) that asks for it.
+            entry["visible"] = False
         if centers is not None and not np.all(np.isnan(centers)):
             filled = centers.copy()
             last = None
@@ -1410,6 +1554,36 @@ def compile_scene_spec(spec: dict[str, Any], *, compress_level: int = 9) -> Bund
                                           spec.get("procedural_kde_sources") or {})
         volumes.append(volume)
         volume_colormaps.setdefault(volume["stateKey"], renamed)
+
+    # ---- curved 3D meshes / sheets (compiled as traces, like flows)
+    world_gc_default = [8122.0, 0.0, 0.0]
+    for layer in vol_block.get("layers") or []:
+        c = ((layer or {}).get("default_controls") or {}).get("galactic_center")
+        if isinstance(c, list) and len(c) == 3:
+            world_gc_default = [float(v) for v in c]
+            break
+    hidden_meshes: list[str] = []
+    mesh_keys: list[str] = []
+    for mi, mesh in enumerate(spec.get("meshes") or []):
+        compiled = (
+            _compile_mesh(
+                builder,
+                mesh,
+                colormaps,
+                mi,
+                image_centers=image_centers,
+                times=times,
+                world_gc=world_gc_default,
+                co_rotation=co_rotation,
+            )
+            if isinstance(mesh, dict)
+            else None
+        )
+        if compiled is not None:
+            traces.append(compiled)
+            mesh_keys.append(compiled["key"])
+            if mesh.get("visible") is False:
+                hidden_meshes.append(compiled["key"])
 
     # ---- sky
     sky_panel = spec.get("sky_panel") or {}
@@ -1463,14 +1637,17 @@ def compile_scene_spec(spec: dict[str, Any], *, compress_level: int = 9) -> Bund
         "sunTrace": sun_key,
         "galacticCenter": gc or [8122.0, 0.0, 0.0],
         "showAxes": bool(spec.get("show_axes", False)),
+        # How fast the Galaxy turns past the scene's (LSR-centred, fixed-axis)
+        # frame: rad/Myr. The viewer can turn the view with it ("co-rotating").
+        "coRotationRate": _num((spec.get("volumes") or {}).get("co_rotation_rate_rad_per_myr"), 0.0),
         "axisTitles": {k: str(((spec.get("axes") or {}).get(k) or {}).get("title") or f"{k.upper()} (pc)") for k in "xyz"},
     }
 
     animation = spec.get("animation") or {}
     initial_state = _remap_frame_fields(_local_names(_clean_json(_strip_heavy(init))), order)
-    if hidden_flows and isinstance(initial_state, dict):
+    if (hidden_flows or hidden_meshes) and isinstance(initial_state, dict):
         legend_state = initial_state.setdefault("legend_state", {})
-        for key in hidden_flows:
+        for key in (*hidden_flows, *hidden_meshes):
             legend_state.setdefault(key, False)
     states = _remap_states_frames(_local_names(_clean_json(spec.get("states") or {})), order)
     items = (states.get("items") if isinstance(states, dict) else None) or []
@@ -1521,11 +1698,13 @@ def compile_scene_spec(spec: dict[str, Any], *, compress_level: int = 9) -> Bund
             "mobile": bool((spec.get("mobile") or {}).get("enabled")),
         },
     }
-    # Flows belong to every trace group (their legend state decides visibility).
+    # Flows and meshes belong to every trace group; hidden ones stay listed as
+    # "legendonly" so switching groups never turns a default-off mesh back on.
+    hidden_overlays = set(hidden_flows) | set(hidden_meshes)
     for vis in manifest["groups"]["visibility"].values():
         if isinstance(vis, dict):
-            for key in flow_keys:
-                vis.setdefault(key, True)
+            for key in (*flow_keys, *mesh_keys):
+                vis.setdefault(key, "legendonly" if key in hidden_overlays else True)
     if isinstance(spec.get("provenance"), dict):
         manifest["provenance"] = _clean_json(_strip_heavy(spec["provenance"]))
     # Labels, curves and shells drawn on the figure (oviz.annotations).

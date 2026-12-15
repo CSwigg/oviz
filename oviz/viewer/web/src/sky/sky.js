@@ -3,16 +3,18 @@
 import { h, icon, iconButton, clear, MOD } from "../ui/dom.js";
 import { slider, miniSeg, select, numberInput } from "../ui/controls.js";
 import { AladinSky } from "./aladin.js";
+import { serverName } from "./mirrors.js";
 import { MembersLayer } from "./members.js";
 import { SkyPicker } from "./picker.js";
 import { SkyIdentify, resolveName, lookAtPose } from "./identify.js";
 import { SkyLens } from "./lens.js";
-import { surveyInfo, surveyLabel, thumbnailUrl, formatWavelength, SKY_SURVEYS } from "./catalog.js";
+import { surveyInfo, surveyLabel, thumbnailUrl, onThumbError, formatWavelength, SKY_SURVEYS } from "./catalog.js";
 import { showOnlySurvey, blendSurvey, hideSurvey, crossfadeToWavelength, layersInView } from "./stack.js";
 import { parseColor } from "../core/color.js";
 import { smoothstep, clamp, icrsToGal } from "../core/math.js";
 import { cloneJson } from "../app/state.js";
 import { cpuFramePosition, frameOffset } from "../engine/frames.js";
+import { registerSpherex, isSpherex, expandSpherex, balanceOf, balanceSlider } from "./spherex.js";
 
 // Aladin colormaps and stretches offered for a survey (classic Oviz list).
 const SKY_COLORMAPS = [
@@ -21,6 +23,8 @@ const SKY_COLORMAPS = [
 ];
 
 const DEG = 180 / Math.PI;
+// How near the Sun (pc) a flight into Sky brings its survey in.
+const SKY_ARRIVING_PC = 3;
 
 export class SkyPlugin {
   constructor() {
@@ -36,9 +40,15 @@ export class SkyPlugin {
     if (!this.spec?.enabled) return;
     this.host = h("div", { class: "ov-sky-host", "aria-hidden": "true" });
     v.container.prepend(this.host);
+    // SPHEREx, when the figure says where its tiles are (before the picker
+    // and the stack read the survey list).
+    registerSpherex(this.spec.spherex);
     this.sky = new AladinSky(this.host);
-    this.sky.onLayerStatus = (key, status) => this.onLayerStatus(key, status);
+    this.sky.onLayerStatus = (key, status, err) => this.onLayerStatus(key, status, err);
     this.sky.onNeedApply = () => this.applyLayers();
+    // A survey's source settled (its own server, a mirror, a stand-in):
+    // refresh what names it.
+    this.sky.resolver.subscribe(() => this.sourcesChanged());
     this.picker = new SkyPicker(this);
     // Right-click (long-press) the sky: what SIMBAD lists there.
     this.identify = new SkyIdentify(this);
@@ -78,7 +88,7 @@ export class SkyPlugin {
     // the name of the sky behind the data. It opens the picker (B still
     // shows or hides the background, Shift+B opens the picker anywhere).
     this.bgThumb = h("img", { class: "ov-skybg-thumb", alt: "" });
-    this.bgThumb.addEventListener("error", () => { this.bgThumb.style.visibility = "hidden"; });
+    this.bgThumb.addEventListener("error", () => onThumbError(this.bgThumb));
     this.bgLabel = h("span", { class: "ov-skybg-label" });
     this.bgBtn = h("button", { class: "ov-skybg ov-glass", type: "button", "aria-haspopup": "dialog", onclick: (e) => this.picker.toggle(e.currentTarget) },
       this.bgThumb, this.bgLabel, icon("chevron", "ov-skybg-chev"));
@@ -234,6 +244,8 @@ export class SkyPlugin {
 
   async ensureSky() {
     if (this.sky.ready) return;
+    // Settle where the surveys in view come from while Aladin loads.
+    this.prefetchSurveys(this.layers().filter((l) => l.visible !== false).map((l) => l.survey || l.key));
     await this.sky.init({ survey: this.baseSurvey(), fov: 60 });
     const r = this.viewer.renderer;
     // In Sky view the viewer renders inside Aladin's frame (see AladinSky).
@@ -257,7 +269,9 @@ export class SkyPlugin {
         if (l.visible !== false && (l.opacity ?? 1) > 0.001 && !inView.has(l.key) && !want.some((x) => x.key === l.key)) want.push(l);
       }
     }
-    want.slice(0, 4).forEach((l, i) => setTimeout(() => this.sky.preload(l), 1500 + i * 1200));
+    // A saved view's SPHEREx image is what it shows: preload that too.
+    expandSpherex(want).filter((l) => l.visible !== false && (l.opacity ?? 1) > 0.001)
+      .slice(0, 4).forEach((l, i) => setTimeout(() => this.sky.preload(l), 1500 + i * 1200));
   }
 
   async ensureMembers() {
@@ -304,6 +318,22 @@ export class SkyPlugin {
     this.syncExtras();
     this.lens?.sync();
     v.invalidatePick();
+  }
+
+  /**
+   * A State transition flying into Sky, `t` of the way there: the member
+   * stars are loaded at once and come in over the end of the flight, in
+   * place of their clusters' markers, so the view arrives already as stars.
+   */
+  approach(t) {
+    const v = this.viewer;
+    this.ensureMembers();
+    if (!this.members) return;
+    this._revealAnim?.();
+    this._revealAnim = null;
+    v.skyApproach = t < 1;
+    v.memberReveal = Math.max(v.skyApproach ? 0 : v.memberReveal ?? 0, smoothstep(0.5, 0.95, t));
+    v.renderer.invalidate();
   }
 
   revealMembers(on) {
@@ -355,7 +385,15 @@ export class SkyPlugin {
     const name = bottom ? bottom.label || surveyLabel(bottom.survey || bottom.key) : "";
     const label = !on ? "Sky background (off)" : name ? `Sky background · ${name}` : "Sky background";
     this.bgBtn.setAttribute("aria-label", label);
-    this.bgBtn.dataset.tip = `${label}\nChoose, blend or search surveys  ⇧B · B shows or hides`;
+    const where = bottom ? this.whereFrom(bottom.survey || bottom.key) : null;
+    const note = where?.source === "stand-in" ? `\nShown as ${where.standIn} while the ${where.server || "server"} is offline` : "";
+    this.bgBtn.dataset.tip = `${label}${note}\nChoose, blend or search surveys  ⇧B · B shows or hides`;
+    if (this.credit) {
+      const mirrored = inView.map((l) => this.whereFrom(l.survey || l.key)).find((w) => w?.host && (w.source === "mirror" || w.source === "stand-in"));
+      this.credit.title = mirrored
+        ? `Sky imagery through Aladin Lite, from copies at ${serverName(mirrored.host)} while the ${mirrored.server || "server"} is offline`
+        : "Sky imagery from the CDS, Strasbourg, through Aladin Lite";
+    }
     this.bgLabel.textContent = !on ? "Sky off" : name || "Sky background";
     // The thumbnail of the background (the last one shown while it is off).
     const shown = bottom || layersInView(this.layers(), true)[0];
@@ -379,10 +417,14 @@ export class SkyPlugin {
     // (any offset is parallax against the sky). Show it only after the
     // camera has arrived, and hide it as soon as the camera leaves.
     const atSun = pose.distance < 1e-3 && Math.hypot(pose.target[0], pose.target[1], pose.target[2]) < 1e-3;
+    // A State transition flying into Sky is as good as there for its last few
+    // pc (the parallax left is small and closing): the survey comes in with
+    // the end of the flight instead of after it.
+    const arriving = !!v.skyApproach && pose.distance < SKY_ARRIVING_PC && Math.hypot(pose.target[0], pose.target[1], pose.target[2]) < 1e-3;
     // The survey is today's sky: like the classic viewer it fades out over
     // the first Myr away from the present day.
     const today = 1 - smoothstep(0, 1, Math.min(Math.abs(v.timeline.time), 1));
-    const target = inSky && atSun && this.sky.ready ? today : 0;
+    const target = ((inSky && atSun) || arriving) && this.sky.ready ? today : 0;
     const dt = this._lastTick ? Math.min(now - this._lastTick, 100) : 16;
     this._lastTick = now;
     if (Math.abs(this.bgFade - target) > 1e-4) {
@@ -395,7 +437,10 @@ export class SkyPlugin {
     }
     const op = smoothstep(0, 1, this.bgFade).toFixed(3);
     if (this.host.style.opacity !== op) this.host.style.opacity = op;
-    if (inSky && this.sky.ready) {
+    // Aladin runs only while the sky is shown, fading or being flown to;
+    // behind the 3D view it would redraw every frame, unseen.
+    if (inSky || this.bgFade > 0 || v.controls.mode === "sky") this.sky.keepAwake();
+    if ((inSky || arriving) && this.sky.ready) {
       // A narrower window lowers the widest field Aladin can match.
       const cap = v.controls.maxFovFor("sky");
       if (pose.fov > cap) pose.fov = cap;
@@ -430,7 +475,7 @@ export class SkyPlugin {
   updateMembers() {
     const v = this.viewer;
     const m = this.members;
-    const reveal = v.state.view.mode === "sky" ? v.memberReveal ?? 0 : 0;
+    const reveal = v.state.view.mode === "sky" || v.skyApproach ? v.memberReveal ?? 0 : 0;
     const t = v.timeline.time;
     const frame = v.timeline.frame;
     const zero = v.manifest.time?.zeroIndex ?? v.timeline.zeroFrame();
@@ -471,12 +516,19 @@ export class SkyPlugin {
       bitsVersion += (b?.stateVersion || 0) + (b?.lassoVersion || 0) + (b?.markVersion || 0);
     }
     const mix = v.points.lassoMix;
-    const sig = `${frame.toFixed(4)}|${v._pickVersion}|${bitsVersion}|${mix[0].toFixed(3)},${mix[1].toFixed(3)}|${reveal > 0}`;
+    // How far an isolating annotation has taken hold: what it leaves out fades with it.
+    const isolate = v.isolateFade ?? 1;
+    const sig = `${frame.toFixed(4)}|${v._pickVersion}|${bitsVersion}|${mix[0].toFixed(3)},${mix[1].toFixed(3)}|${reveal > 0}|${isolate.toFixed(3)}`;
     if (sig === this._clusterSig) return;
     this._clusterSig = sig;
     const styles = v.points.params?.styles;
     // Positions as v.objectPosition gives them, without its per-call arrays.
     const p = [0, 0, 0], p0 = [0, 0, 0], off = [0, 0, 0], off0 = [0, 0, 0];
+    // A cluster in several shown traces takes each trace's colour in turn,
+    // the first trace in front: one that fades in or out crossfades with the
+    // next instead of switching. Per cluster: r, g, b and size, by weight.
+    const blend = (this._memberBlend ||= new Float32Array(m.clusterCount * 4));
+    blend.fill(0);
     m.updateClusters((state, color) => {
       state.fill(0);
       color.fill(0);
@@ -498,34 +550,53 @@ export class SkyPlugin {
         frameOffset(d.offset, zero, off0);
         for (let i = 0; i < link.length; i++) {
           const c = link[i];
-          if (c < 0 || state[c * 4 + 3] > 0) continue;
+          if (c < 0) continue;
+          const covered = state[c * 4 + 3];
+          if (covered >= 0.999) continue;
           // Members share their cluster's filter, lasso, birth-tree and
           // annotation state as the marker draws it: hidden or dimmed by
           // the filter (2, 1), birth tree (32) or an isolating annotation
           // (64), and the lasso's level, which blends while a State change plays.
           const b = bits ? bits[i] : 0;
-          const w = Math.min(b & 66 ? 0 : b & 33 ? dim : 1, batch ? batch.lassoWeight(i, mix, dim) : 1);
+          const bitW = (b & 2 ? 0 : b & 33 ? dim : 1) * (b & 64 ? 1 - isolate : 1);
+          const w = Math.min(bitW, batch ? batch.lassoWeight(i, mix, dim) : 1);
           if (w <= 0.001) continue;
           if (!cpuFramePosition(d.position, F, N, i, frame, p) || !cpuFramePosition(d.position, F, N, i, zero, p0)) continue;
           let alpha = opacityScale * w;
           const age = d.ageNow ? d.ageNow[i] : NaN;
           if (age === age) alpha *= t >= -age ? 1 : 0;
-          state[c * 4] = (p[0] + off[0]) - (p0[0] + off0[0]);
-          state[c * 4 + 1] = (p[1] + off[1]) - (p0[1] + off0[1]);
-          state[c * 4 + 2] = (p[2] + off[2]) - (p0[2] + off0[2]);
-          state[c * 4 + 3] = clamp(alpha, 0, 1);
-          color[c * 4] = (rgb ? rgb[i * 3] / 255 : base[0]) * 255;
-          color[c * 4 + 1] = (rgb ? rgb[i * 3 + 1] / 255 : base[1]) * 255;
-          color[c * 4 + 2] = (rgb ? rgb[i * 3 + 2] / 255 : base[2]) * 255;
+          alpha = clamp(alpha, 0, 1);
+          if (alpha <= 0) continue;
+          if (covered <= 0) {
+            state[c * 4] = (p[0] + off[0]) - (p0[0] + off0[0]);
+            state[c * 4 + 1] = (p[1] + off[1]) - (p0[1] + off0[1]);
+            state[c * 4 + 2] = (p[2] + off[2]) - (p0[2] + off0[2]);
+          }
+          let cr = (rgb ? rgb[i * 3] / 255 : base[0]) * 255;
+          let cg = (rgb ? rgb[i * 3 + 1] / 255 : base[1]) * 255;
+          let cb = (rgb ? rgb[i * 3 + 2] / 255 : base[2]) * 255;
           // An annotation's highlight colours the members too.
           const mk = batch?.mark;
           if (mk && mk[i * 4 + 3]) {
             const k = mk[i * 4 + 3] / 255;
-            for (let j = 0; j < 3; j++) color[c * 4 + j] = color[c * 4 + j] * (1 - k) + mk[i * 4 + j] * k;
+            cr = cr * (1 - k) + mk[i * 4] * k;
+            cg = cg * (1 - k) + mk[i * 4 + 1] * k;
+            cb = cb * (1 - k) + mk[i * 4 + 2] * k;
           }
           const sf = d.starsFactor ? d.starsFactor[i] : 1;
-          color[c * 4 + 3] = clamp(sf / 2.75, 0, 1) * 255;
+          // This trace shows through what the traces before it left uncovered.
+          const share = alpha * (1 - covered);
+          blend[c * 4] += cr * share;
+          blend[c * 4 + 1] += cg * share;
+          blend[c * 4 + 2] += cb * share;
+          blend[c * 4 + 3] += clamp(sf / 2.75, 0, 1) * 255 * share;
+          state[c * 4 + 3] = covered + share;
         }
+      }
+      for (let c = 0; c < m.clusterCount; c++) {
+        const a = state[c * 4 + 3];
+        if (a <= 0) continue;
+        for (let j = 0; j < 4; j++) color[c * 4 + j] = blend[c * 4 + j] / a;
       }
     });
   }
@@ -595,7 +666,7 @@ export class SkyPlugin {
 
   applyLayers() {
     if (!this.sky.ready) return;
-    this.sky.applyStack(this.layers(), { backgroundVisible: this.viewer.state.sky.backgroundVisible });
+    this.sky.applyStack(expandSpherex(this.layers()), { backgroundVisible: this.viewer.state.sky.backgroundVisible });
   }
 
   /** Something in the stack changed: refresh the panel row list, the picker and the button. */
@@ -668,6 +739,21 @@ export class SkyPlugin {
     this._listTimer = setTimeout(() => this.renderLayerList(), 200);
   }
 
+  /** The SPHEREx layer in the stack, or null. */
+  spherexLayer() {
+    return this.layers().find(isSpherex) || null;
+  }
+
+  /** SPHEREx's balance: −1 Dust, 0 Dust and gas, 1 Hydrogen (the picker's and editor's slider). */
+  setSpherexBalance(b, { quiet = false } = {}) {
+    const l = this.spherexLayer();
+    if (!l) return;
+    l.balance = balanceOf({ balance: b });
+    this.throttledApply();
+    if (quiet) this.picker?.sync();
+    else this.changed();
+  }
+
   /** Move a survey above (dir −1) or below (+1) the next survey in view. */
   moveLayer(key, dir) {
     const list = this.layers().slice();
@@ -682,17 +768,54 @@ export class SkyPlugin {
   }
 
   /** A survey Aladin could not load: say so once and mark it in the picker. */
-  onLayerStatus(key, status) {
+  onLayerStatus(key, status, err) {
     if (status === "error") {
       const l = this.layerByKey(key);
       (this._warned ||= new Set());
       if (!this._warned.has(key)) {
         this._warned.add(key);
-        this.ui.toast(`Could not load ${l?.label || key}: the survey is unavailable or the ID is wrong`, { icon: icon("globe"), ms: 4200 });
+        if (err?.offline) this.sayOffline(l?.survey || key, l?.label);
+        else this.ui.toast(`Could not load ${l?.label || key}: the survey is unavailable or the ID is wrong`, { icon: icon("globe"), ms: 4200 });
       }
     }
     this.picker?.sync();
     this.renderLayerList();
+  }
+
+  /** Where a survey's tiles come from, once settled (see mirrors.js), else null. */
+  whereFrom(id) {
+    return this.sky?.resolver?.peek(id) || null;
+  }
+
+  /** Whether no server for a survey answers. */
+  isOffline(id) {
+    return this.whereFrom(id)?.source === "offline";
+  }
+
+  /** Settle where surveys come from ahead of need. */
+  prefetchSurveys(ids) {
+    this.sky?.resolver?.prefetch(ids);
+  }
+
+  /** Say, calmly, that a survey has no server answering. */
+  sayOffline(id, label) {
+    const where = this.whereFrom(id);
+    const name = label || surveyInfo(id).label || surveyLabel(id);
+    const why = where?.server === "CDS" ? "while the CDS in Strasbourg is offline" : "right now: its server is not answering";
+    this.ui.toast(`${name} is not available ${why}`, { icon: icon("globe"), ms: 4200 });
+  }
+
+  /** Sources settled: refresh the names, notes and badges (batched). */
+  sourcesChanged() {
+    if (this._sourcesQueued) return;
+    this._sourcesQueued = true;
+    setTimeout(() => {
+      this._sourcesQueued = false;
+      if (this.picker?.open) this.picker.sync();
+      this.syncExtras();
+      this.renderLayerList();
+      if (this.viewer.state.sky.lens) this.lens?.renderChip();
+    }, 60);
   }
 
   /** The Layers panel's Sky section: what is in view, with the full editor. */
@@ -733,13 +856,13 @@ export class SkyPlugin {
       const isBase = i === view.length - 1;
       const key = l.key;
       const failed = this.sky.failed?.has(key);
-      const badge = failed ? "Unavailable" : isBase ? "Background" : `Blend ${Math.round((l.opacity ?? 1) * 100)}%`;
+      const badge = failed ? (this.sky.failed.get(key)?.offline ? "Offline" : "Unavailable") : isBase ? "Background" : `Blend ${Math.round((l.opacity ?? 1) * 100)}%`;
       const eye = iconButton("eye", `Hide ${l.label || key}`, () => this.hideLayer(key), { cls: "ov-eye" });
       const chev = iconButton("chevron", `Adjust ${l.label || key}`, () => { this.expanded = this.expanded === key ? null : key; this.renderLayerList(); }, { cls: "ov-chev" });
       const name = h("button", { class: "ov-row-name", type: "button", title: `${l.survey || key}\nClick to adjust` }, l.label || surveyLabel(l.survey || key));
       name.addEventListener("click", () => { this.expanded = this.expanded === key ? null : key; this.renderLayerList(); });
       const thumb = h("img", { class: "ov-sky-thumb", alt: "", src: thumbnailUrl(l.survey || key, this.spec.thumbs), loading: "lazy" });
-      thumb.addEventListener("error", () => thumb.remove(), { once: true });
+      thumb.addEventListener("error", () => onThumbError(thumb));
       const row = h("div", { class: "ov-row", "data-visible": String(st.backgroundVisible), "data-expanded": String(this.expanded === key), "data-failed": String(!!failed) },
         h("span", { class: "ov-swatch-btn" }, thumb),
         name,
@@ -761,7 +884,12 @@ export class SkyPlugin {
       onChange: (x) => { const cur = this.layerByKey(key); if (cur) { cur[field] = x; this.applyLayers(); } },
     });
     const clearCuts = h("button", { class: "ov-btn ov-btn--sm", type: "button", title: "Let Aladin choose the cuts", onclick: () => { this.patchLayer(key, { cut_min: undefined, cut_max: undefined }); } }, "Auto");
+    // SPHEREx: its balance between dust and hydrogen (its colours are its own).
+    const spherex = isSpherex(l)
+      ? balanceSlider({ value: balanceOf(l), onInput: (b) => this.setSpherexBalance(b, { quiet: true }), onChange: (b) => this.setSpherexBalance(b) }).el
+      : null;
     return h("div", { class: "ov-editor" },
+      spherex,
       slider({ label: "Opacity", min: 0, max: 1, value: l.opacity ?? 1, format: (x) => `${Math.round(x * 100)}%`, onInput: (x) => this.setLayerOpacity(key, x, { quiet: true }), onChange: () => this.changed() }),
       miniSeg({ label: "Stretch", value: stretch, options: [{ value: "linear", label: "Linear" }, { value: "log", label: "Log" }, { value: "asinh", label: "Asinh" }, { value: "sqrt", label: "Sqrt" }], onChange: (x) => this.patchLayer(key, { stretch: x }) }),
       select({ label: "Colours", value: l.colormap || "native", options: SKY_COLORMAPS.map(([value, label]) => ({ value, label })), onChange: (x) => this.patchLayer(key, { colormap: x === "native" ? undefined : x }) }),

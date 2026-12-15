@@ -32,7 +32,9 @@ Layers                 **1–9** toggle, Shift + number or double-click solos, *
                        opens the layers panel.
 Sky                    **V** flies to the Sun and looks out; **Shift + B** picks the
                        background survey.
-Views                  **N** saves a view, **Y** opens the story, **P** presents.
+Views                  **N** saves a view (on a view: a new one without its words),
+                       **Shift + N** updates the view you are on, **Esc** leaves
+                       it, **Y** opens the story, **P** presents.
 Annotate               **K** (or the pen button) draws labels, curves, arrows,
                        bubbles, shells and boxes in 3D. Drag handles to move,
                        bend and resize, the ↻ handle to turn a shape (Shift:
@@ -203,7 +205,37 @@ Browser API
 ``states``
     ``list()``, ``goTo(indexOrId)``, ``next()``, ``previous()``, ``add()``,
     ``capture()``, ``present(on)``, ``exportHtml({presentOnly, currentOnly,
-    download})`` (``download: false`` returns the HTML text).
+    download})`` (``download: false`` returns the HTML text). ``current()``
+    is the view you are on (1-based, 0 for none): words written and drawings
+    made go into it. ``leave()`` leaves it (Esc), taking its words, drawings
+    and plots off the figure; ``updateCurrent()`` gives it the camera, time
+    and layers you see (Shift+N). On a view, ``add()`` makes the next view
+    without them, except boxes kept on new views.
+``slides``
+    The figure's slide deck (see :mod:`oviz.slides`): ``list()``,
+    ``current()``, ``goTo(n | id, step)``, ``next()``, ``previous()``,
+    ``start(n)``, ``stop()``, ``edit(on)``, ``overview(on)``,
+    ``presenter(on)`` (the presenter view, a second window; it opens only
+    from a key press or click), ``undo()``, ``redo()``, ``deck()`` and
+    ``setDeck(json)``. The root element fires ``oviz:slide`` events with
+    ``{index, step, id}``.
+``text``
+    Titles, captions and notes over the figure (text mode, Shift+T), saved
+    with each view: ``doc()``, ``setDoc(json)``, ``edit(on)``,
+    ``add(preset, fields)`` (``"title"``, ``"body"`` or ``"caption"``;
+    returns the new id), ``remove(id)``, ``select(id)`` and ``active``. A
+    document's ``fade`` (0…0.9) dims the scene behind the view's words; a
+    box with ``keep: true`` carries into new views made from its view.
+``setStage({top, right, bottom, left})``
+    A view's stage (fractions of the window that its plots cover): the scene
+    centres in the rest. Saved views keep it (``ext.stage``).
+
+Plots that are not 3D space (:class:`oviz.slides.PlotWidgets`, ``manifest.plots``)
+open as widgets from the Widgets menu. Each follows the scene's time, has a
+⚙ menu for its look, and can steer the scene: selecting a time range
+(Shift-drag) dims the clusters not born then or shows exactly those
+supernovae, depending on its ``link``. Saved views remember which plots are
+open, where, and how they look.
 ``stats()``
     Frame and volume timings.
 

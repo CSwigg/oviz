@@ -5,6 +5,7 @@ import { h, icon, iconButton, clear, fmtInt, fmt } from "./dom.js";
 import { slider, toggle, select, miniSeg, colorPicker, numberInput } from "./controls.js";
 import { lutGradient } from "../core/color.js";
 import { flowStyle } from "../layers/flow.js";
+import { meshStyle } from "../layers/meshes.js";
 import { applyGroupDefaults, groupMode, volumeGroupMode, clampVolumeState, volumeColormap, volumeColorField, toggleAllPlan, soloPlan } from "../app/state.js";
 
 export class LayersPanel {
@@ -277,6 +278,7 @@ export class LayersPanel {
 
   traceEditor(trace) {
     if (trace.flow) return this.flowEditor(trace);
+    if (trace.mesh) return this.meshEditor(trace);
     const v = this.viewer;
     const st = v.state.traces[trace.key] || {};
     const wrap = h("div", { class: "ov-editor" });
@@ -419,6 +421,76 @@ export class LayersPanel {
       slider({ label: "Trail", min: 0.05, max: 40, value: fs.tail, scale: "log", format: (x) => `${fmtFlow(x)} Myr`, onInput: (x) => set({ flowTail: x }) }),
       slider({ label: "Lines between pulses", min: 0, max: 1, step: 0.01, value: fs.rail, format: (x) => `${Math.round(x * 100)}%`, onInput: (x) => set({ flowRail: x }) }),
       h("div", { class: "ov-note" }, `${fmtInt(F.lines)} lines · ${valueLabel} ${formatSci(F.speedRange[0])} to ${formatSci(F.speedRange[1])}${unit}`),
+      h("div", { class: "ov-field-row" }, h("button", { class: "ov-btn ov-btn--sm ov-btn--ghost", type: "button", onclick: () => {
+        const vis = v.state.traces[key]?.visible;
+        v.state.traces[key] = { visible: vis, inGroup: true };
+        set({});
+        this.expand(key); this.expand(key);
+      } }, "Reset")));
+    return wrap;
+  }
+
+  /**
+   * A curved mesh / sheet layer's settings: colour (by scalar height through
+   * a colormap, or solid), range, sheet opacity, polar grid and elevation
+   * contour strength, and optional precession with time.
+   */
+  meshEditor(trace) {
+    const v = this.viewer;
+    const key = trace.key;
+    const M = trace.mesh;
+    const st = () => v.state.traces[key] || {};
+    const ms = meshStyle(trace, st());
+    const set = (patch) => v.setTraceStyle(key, patch);
+    const wrap = h("div", { class: "ov-editor" });
+    const unit = M.unit ? ` ${M.unit}` : "";
+    const valueLabel = M.colorLabel || "Value";
+    const solid = h("div", { class: "ov-field" },
+      h("div", { class: "ov-field-head" }, h("span", { class: "ov-field-label" }, "Colour")),
+      colorPicker({ value: ms.color, onChange: (c) => set({ color: c, colorMode: "fixed" }) }));
+    const byValue = h("div", { style: { display: "grid", gap: "10px" } });
+    if (M.colormap) {
+      const seen = new Set();
+      const names = [M.colormap, ...this.lutFor.keys()].filter((n) => {
+        const label = this.ui.cmapLabel(n).toLowerCase();
+        if (n.includes("~") || seen.has(label)) return false;
+        seen.add(label);
+        return true;
+      });
+      const ramp = h("div", { class: "ov-ramp" });
+      const paint = (n) => { const lut = this.lutFor.get(n); if (lut) ramp.style.background = lutGradient(lut); };
+      paint(ms.colormap);
+      const [lo0, hi0] = M.valueRange || [-1000, 1000];
+      const step = niceStep(hi0 - lo0);
+      const lo = numberInput({ label: `Low${unit}`, value: +ms.range[0].toPrecision(4), step, onChange: (x) => set({ cmin: x }) });
+      const hi = numberInput({ label: `High${unit}`, value: +ms.range[1].toPrecision(4), step, onChange: (x) => set({ cmax: x }) });
+      byValue.append(
+        select({ label: "Colormap", value: ms.colormap, options: names.map((n) => ({ value: n, label: this.ui.cmapLabel(n) })), onChange: (n) => { set({ colormap: n }); paint(n); } }),
+        ramp,
+        h("div", { class: "ov-field-row" }, lo, hi));
+      const show = (m) => { byValue.hidden = m !== "by_value"; solid.hidden = m === "by_value"; };
+      wrap.append(miniSeg({
+        label: "Colour by", value: ms.byValue ? "by_value" : "fixed",
+        options: [{ value: "by_value", label: valueLabel }, { value: "fixed", label: "Solid" }],
+        onChange: (m) => { set({ colorMode: m }); show(m); },
+      }));
+      show(ms.byValue ? "by_value" : "fixed");
+    }
+    wrap.append(byValue, solid,
+      slider({ label: "Sheet opacity", min: 0, max: 1, step: 0.01, value: st().opacity ?? trace.opacity, format: (x) => `${Math.round(x * 100)}%`, onInput: (x) => set({ opacity: x }) }),
+      slider({ label: "Polar grid", min: 0, max: 1, step: 0.01, value: ms.gridOpacity, format: (x) => `${Math.round(x * 100)}%`, onInput: (x) => set({ meshGridOpacity: x }) }),
+      slider({ label: "Height contours", min: 0, max: 1, step: 0.01, value: ms.contourOpacity, format: (x) => `${Math.round(x * 100)}%`, onInput: (x) => set({ meshContourOpacity: x }) }));
+    if (M.precessionRate) {
+      const rateLabel = M.precessionKmsKpc ? `${M.precessionKmsKpc.toFixed(1)} km/s/kpc prograde` : "Prograde warp precession";
+      wrap.append(toggle({
+        label: "Precess with time", hint: rateLabel,
+        checked: ms.precess,
+        onChange: (x) => set({ meshPrecess: x }),
+      }));
+    }
+    if (trace.description) wrap.append(h("div", { class: "ov-note" }, trace.description));
+    wrap.append(
+      h("div", { class: "ov-note" }, `${fmtInt(M.triangles)} triangles · ${valueLabel} ${formatSci(ms.range[0])} to ${formatSci(ms.range[1])}${unit}`),
       h("div", { class: "ov-field-row" }, h("button", { class: "ov-btn ov-btn--sm ov-btn--ghost", type: "button", onclick: () => {
         const vis = v.state.traces[key]?.visible;
         v.state.traces[key] = { visible: vis, inGroup: true };
@@ -610,7 +682,7 @@ export class LayersPanel {
         if (r.shownVisible !== visible) { r.shownVisible = visible; r.eye.replaceChildren(icon(visible ? "eye" : "eyeOff")); }
         const cb = r.trace.colorBy;
         const mode = st.colorMode || cb?.defaultMode || "fixed";
-        const flowLut = flowRamp(r.trace, st, this.lutFor);
+        const flowLut = flowRamp(r.trace, st, this.lutFor) || meshRamp(r.trace, st, this.lutFor);
         if (flowLut || (mode === "by_value" && cb)) {
           const lut = flowLut || this.lutFor.get(st.colormap || cb.colormap);
           r.swatch.className = "ov-swatch ov-swatch--ramp";
@@ -643,6 +715,13 @@ export function flowRamp(trace, st, luts) {
   if (!trace?.flow) return null;
   const fs = flowStyle(trace, st || {});
   return fs.byValue ? luts.get(fs.colormap) || luts.get(trace.flow.colormap) || null : null;
+}
+
+/** A curved mesh layer coloured by value shows its colormap as its swatch. */
+export function meshRamp(trace, st, luts) {
+  if (!trace?.mesh) return null;
+  const ms = meshStyle(trace, st || {});
+  return ms.byValue ? luts.get(ms.colormap) || luts.get(trace.mesh.colormap) || null : null;
 }
 
 function fmtFlow(x) {

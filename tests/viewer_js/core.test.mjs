@@ -109,6 +109,26 @@ test("camera pose ↔ eye/target round-trip and log-distance lerp", () => {
   close(lerpPose(a, b, 0.5).distance, 100, 1e-6);
 });
 
+test("Sky poses zoom uniformly, and a flight to the Sun keeps moving", () => {
+  // From one Sky gaze to another the field of view is interpolated in the log.
+  const wide = makePose({ distance: 0, fov: 80 }), close_ = makePose({ distance: 0, fov: 5 });
+  const mid = lerpPose(wide, close_, 0.5);
+  assert.equal(mid.distance, 0);
+  close(mid.fov, Math.sqrt(80 * 5), 1e-9);
+  // In 3D the field of view is not the zoom: it stays linear.
+  close(lerpPose(makePose({ distance: 100, fov: 40 }), makePose({ distance: 400, fov: 60 }), 0.5).fov, 50, 1e-9);
+  // A flight into Sky starts and ends exactly, never turns back, and is
+  // still well away from the Sun halfway (a log down to nothing was not).
+  const out = makePose({ distance: 3200, fov: 60 }), sun = makePose({ distance: 0, fov: 90 });
+  close(lerpPose(out, sun, 0).distance, 3200, 1e-9);
+  assert.equal(lerpPose(out, sun, 1).distance, 0);
+  let last = Infinity;
+  for (let k = 0; k <= 20; k++) { const d = lerpPose(out, sun, k / 20).distance; assert.ok(d < last || d === 0); last = d; }
+  assert.ok(lerpPose(out, sun, 0.5).distance > 300);
+  // The way back out is the same path.
+  close(lerpPose(sun, out, 0.25).distance, lerpPose(out, sun, 0.75).distance, 1e-9);
+});
+
 test("view links encode and decode", () => {
   const viewer = {
     pose: { target: [1.23, 4.56, 7.89], distance: 1500, yaw: 1.2345, pitch: -0.25, fov: 45 },

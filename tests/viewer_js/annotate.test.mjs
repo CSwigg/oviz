@@ -33,6 +33,11 @@ test("documents from files, links and Python are cleaned", () => {
   assert.ok(doc.items.every((i) => ids.has(i.group)));
   assert.ok(!ids.has("empty"));
   assert.deepEqual(normalizeAnnotations(null), emptyAnnotations());
+  // A group may stay off the key (a selection box, a label that names itself).
+  const off = normalizeAnnotations({ groups: [{ id: "g", inKey: false }, { id: "k", inKey: true }], items: [
+    { kind: "text", group: "g", at: [0, 0, 0], text: "Sun" }, { kind: "text", group: "k", at: [1, 0, 0], text: "x" }] });
+  assert.equal(off.groups[0].inKey, false);
+  assert.equal("inKey" in off.groups[1], false, "on the key is the default");
 });
 
 test("notes from earlier figures become labels in a Notes entry", () => {

@@ -12,7 +12,7 @@ import { makePose, poseFromEyeTarget, clonePose } from "../engine/camera.js";
 
 export const STATE_VERSION = 2;
 
-function defaultVolumeState(spec) {
+export function defaultVolumeState(spec) {
   const d = spec.defaults || {};
   const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
   return {
@@ -148,6 +148,8 @@ export function initialViewerState(manifest) {
       lassoVolumes: bool(init.lasso_volume_selection_enabled, true),
       axes: bool(gc.axes_visible, manifest.world?.showAxes),
       trails: 0,
+      // How much the view turns with the Galaxy (0 off … 1 co-rotating).
+      coRotate: clamp(num(gc.co_rotating_view, 0), 0, 1),
     },
     sky: {
       // Classic sky groups filter what is drawn: the layers outside the
@@ -183,7 +185,7 @@ export function initialViewerState(manifest) {
     state.volumes[spec.stateKey] = vs;
   }
   for (const img of manifest.images || []) {
-    state.images[img.key] = { visible: init.galaxy_image !== false, opacity: 1 };
+    state.images[img.key] = { visible: init.galaxy_image !== false && img.visible !== false, opacity: 1 };
   }
   if (Number.isFinite(Number(init.current_frame_value))) state.time.frame = Number(init.current_frame_value);
   else if (Number.isFinite(Number(init.current_frame_index))) state.time.frame = Number(init.current_frame_index);

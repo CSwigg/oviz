@@ -9,6 +9,7 @@ import { clonePose, lerpPose, makePose, sanitizePose } from "../engine/camera.js
 import { normalizeAnchor } from "../engine/anchor.js";
 import { cloneJson, legacySnapshotToState, STATE_VERSION, autoOrbitRate } from "./state.js";
 import { clamp, lerp, easeInOutCubic } from "../core/math.js";
+import { resolveSceneState } from "../ui/slides-model.js";
 
 const EASINGS = {
   linear: (t) => t,
@@ -55,7 +56,74 @@ export function readTransition(t, fallback = null) {
  * `preserve_camera_on_navigation`, `camera_behavior`/`cameraBehavior`,
  * `state` holding a legacy snapshot, and `transition.duration`.
  */
-export function importStates(manifest, baseState) {
+/**
+ * A view saved before some of the figure's layers existed (the figure was
+ * rebuilt with more data) never shows them: each layer its state does not
+ * mention takes the opening view's settings, hidden. (Views captured in the
+ * browser list every layer they knew; scene patches and classic states are
+ * built over the opening view, so they know them all.)
+ */
+export function fillUnknownLayers(state, base) {
+  if (!state || !base) return state;
+  for (const kind of ["traces", "volumes", "images"]) {
+    const known = state[kind] && typeof state[kind] === "object" ? state[kind] : (state[kind] = {});
+    for (const [key, entry] of Object.entries(base[kind] || {})) {
+      if (key in known) continue;
+      known[key] = { ...cloneJson(entry || {}), visible: false };
+      if (kind === "traces") known[key].inGroup = false;
+    }
+  }
+  return state;
+}
+
+/**
+ * What one view asks of the presenter (a view's `present`), or null:
+ * `hold_ms`, how long it stays once the move into it has ended while the
+ * story plays; `key`, rows of [colour, name] shown in place of the figure's
+ * key and colour bars; `free_heading`, reach a 3D view from the side the
+ * camera is already on; `references`, show the story's references beside it.
+ */
+export function readViewPresent(p) {
+  if (!p || typeof p !== "object") return null;
+  const out = {};
+  const hold = Number(p.hold_ms);
+  if (Number.isFinite(hold) && hold > 0) out.hold_ms = clamp(hold, 200, 600000);
+  if (Array.isArray(p.key)) {
+    const rows = p.key.filter((r) => Array.isArray(r) && r.length >= 2).map((r) => [String(r[0]), String(r[1])]);
+    if (rows.length) out.key = rows;
+  }
+  if (p.free_heading) out.free_heading = true;
+  if (p.references) out.references = true;
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * What the story as a whole asks of the presenter (the block's `present`),
+ * or null: `autoplay`, play from the moment the story is first shown;
+ * `words`, the colour of each name a caption or key may use, as in
+ * "{dust|the dust}"; `references`, rows of [what, who].
+ */
+export function readStoryPresent(p) {
+  if (!p || typeof p !== "object") return null;
+  const out = {};
+  if (p.autoplay) out.autoplay = true;
+  // A view with no caption shows its name, unless the story says not to.
+  if (p.names === false) out.names = false;
+  if (p.words && typeof p.words === "object") {
+    const words = {};
+    for (const [name, colour] of Object.entries(p.words)) {
+      if (/^[a-z][a-z0-9-]*$/i.test(name) && typeof colour === "string" && colour.trim()) words[name] = colour.trim();
+    }
+    if (Object.keys(words).length) out.words = words;
+  }
+  if (Array.isArray(p.references)) {
+    const rows = p.references.filter((r) => Array.isArray(r) && r.length >= 2).map((r) => [String(r[0]), String(r[1])]);
+    if (rows.length) out.references = rows;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function importStates(manifest, baseState, env = null) {
   const block = manifest.states || {};
   const raw = block.items ?? block.ordered_states;
   const items = Array.isArray(raw) ? raw : [];
@@ -66,8 +134,11 @@ export function importStates(manifest, baseState) {
     if (!item || typeof item !== "object") continue;
     let state = null;
     const snap = item.snapshot ?? item.state;
-    if (snap && snap.version === STATE_VERSION) state = cloneJson(snap);
+    if (snap && snap.version === STATE_VERSION) state = fillUnknownLayers(cloneJson(snap), baseState);
     else if (snap && typeof snap === "object") state = legacySnapshotToState(snap, manifest, baseState);
+    // A scene patch over the opening view (what Python's oviz.slides.Story writes): camera, time,
+    // layers and plugin state such as the view's text and widgets.
+    else if (item.scene && typeof item.scene === "object" && env) state = resolveSceneState(baseState, item.scene, env);
     if (!state) continue;
     const cam = String(item.camera_behavior ?? item.cameraBehavior ?? item.camera ?? "").trim().toLowerCase();
     const thumb = typeof item.thumb === "string" ? item.thumb : assets[item.thumb?.__oviz_asset_ref__];
@@ -78,27 +149,50 @@ export function importStates(manifest, baseState) {
       thumb: typeof thumb === "string" ? thumb : "",
       camera: cam === "keep" || cam === "follow" ? cam : defaultCamera,
       transition: readTransition(item.transition),
+      present: readViewPresent(item.present),
       state,
     });
   }
   return {
     items: out,
+    present: readStoryPresent(block.present),
     presentOnly: !!block.present_only,
     defaultMode: block.default_mode === "present" ? "present" : "edit",
     defaultTransition: readTransition(block.default_transition, { duration_ms: 1200, easing: "easeInOutCubic" }),
     projectId: String(block.project_id || ""),
+    savedAt: String(block.saved_at || ""),
     autosave: block.autosave_drafts !== false,
   };
+}
+
+/**
+ * What to do with the views this browser kept for a figure (`draft`) when a
+ * file of it opens (saved at `fileAt`, "" when unknown): "none", "latest"
+ * (the file is an older save: show the latest save, which the browser
+ * kept), "unsaved" (show the edits not yet saved), or "offer" (the file is
+ * newer than the version those edits started from: keep the file, offer
+ * the edits). Drafts record `base`, the save they start from, and `clean`
+ * when they are that save exactly.
+ */
+export function draftDecision(draft, fileAt, sameItems) {
+  if (!draft || sameItems) return "none";
+  const base = String(draft.base || "");
+  fileAt = String(fileAt || "");
+  if (base && fileAt && fileAt > base) return draft.clean ? "none" : "offer";
+  if (draft.clean) return base && base !== fileAt ? "latest" : "none";
+  return "unsaved";
 }
 
 export function exportStatesBlock(project, { presentOnly = false, defaultMode = "edit" } = {}) {
   return {
     schema_version: 2,
     project_id: project.projectId,
+    saved_at: project.savedAt || undefined,
     present_only: !!presentOnly,
     default_mode: defaultMode,
     autosave_drafts: project.autosave !== false,
     default_transition: project.defaultTransition,
+    present: project.present || undefined,
     items: project.items.map((it) => ({
       id: it.id,
       name: it.name,
@@ -106,6 +200,7 @@ export function exportStatesBlock(project, { presentOnly = false, defaultMode = 
       thumb: it.thumb || "",
       camera: it.camera,
       transition: it.transition,
+      present: it.present || undefined,
       state: it.state,
     })),
   };
@@ -150,6 +245,27 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
   // Arc the camera out when the view jumps far, like a real camera move.
   const jump = Math.hypot(poseB.target[0] - poseA.target[0], poseB.target[1] - poseA.target[1], poseB.target[2] - poseA.target[2]);
   const lift = modeChange ? 0 : Math.min(jump * 0.3, Math.max(poseA.distance, poseB.distance) * 1.2);
+  // From one Sky gaze to a far one the view zooms out on the way, to about
+  // the angle it turns through, so the move reads as one sweep across the sky.
+  let skyArc = 0;
+  if (!keepCamera && !modeChange && from.view.mode === "sky" && poseA.fov > 0 && poseB.fov > 0) {
+    const turn = gazeAngle(poseA, poseB);
+    const widest = Math.min(SKY_ARC_MAX_FOV, turn * 0.85);
+    if (widest > Math.max(poseA.fov, poseB.fov) * 1.25) skyArc = Math.log(widest) - (Math.log(poseA.fov) + Math.log(poseB.fov)) / 2;
+  }
+  // A camera that is turning keeps turning through the move: at the target's
+  // rate when that view turns too, else easing to rest before it arrives.
+  const orbitA = !keepCamera && from.view.mode !== "sky" ? autoOrbitRate(from.global) : 0;
+  const orbitB = !keepCamera && !modeChange && to.view.mode !== "sky" ? autoOrbitRate(to.global || from.global) : 0;
+  let orbitYaw = 0, orbitAt = null;
+  // Into Sky: the member stars load now and come in over the end of the flight.
+  const intoSky = modeChange && to.view.mode === "sky" && to.sky?.members !== "clusters";
+  if (intoSky) sky?.approach?.(0);
+  else if (viewer.skyApproach) {
+    // A flight into Sky that was cut short: its stars go with it.
+    viewer.skyApproach = false;
+    if (from.view.mode !== "sky") viewer.memberReveal = 0;
+  }
   const tmpPose = makePose();
   const frameA = from.time.frame, frameB = to.time?.frame ?? frameA;
   const skyA = from.sky?.layers || [];
@@ -175,6 +291,14 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
     if (!keepCamera) {
       lerpPose(poseA, poseB, t, tmpPose);
       if (lift > 0) tmpPose.distance += Math.sin(Math.PI * t) * lift;
+      if (skyArc > 0) tmpPose.fov = Math.exp(Math.log(tmpPose.fov) + Math.sin(Math.PI * t) * skyArc);
+      if (orbitA || orbitB) {
+        const now = performance.now();
+        const dt = orbitAt == null ? 0 : Math.min(now - orbitAt, 100) / 1000;
+        orbitAt = now;
+        orbitYaw += (orbitB ? lerp(orbitA, orbitB, t) : orbitA * (1 - t) * (1 - t)) * dt;
+        tmpPose.yaw += orbitB ? orbitYaw : orbitYaw * (1 - t);
+      }
       Object.assign(viewer.renderer.camera.pose, clonePose(tmpPose));
     }
     // Time
@@ -221,7 +345,7 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
     viewer.volumes.invalidate();
     // Globals
     const ga = from.global || {}, gb = to.global || {};
-    for (const f of ["pointSize", "pointOpacity", "glow", "fadeTime", "gridOpacity", "trails"]) {
+    for (const f of ["pointSize", "pointOpacity", "glow", "fadeTime", "gridOpacity", "trails", "coRotate"]) {
       if (Number.isFinite(ga[f]) && Number.isFinite(gb[f])) st.global[f] = lerp(ga[f], gb[f], t);
     }
     for (const f of ["fadeInOut", "fadeByOpacity", "sizeByStars", "labels"]) st.global[f] = (t < 0.5 ? ga : gb)[f];
@@ -248,6 +372,8 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
         const oa = onA && a && a.visible !== false ? a.opacity ?? 1 : 0;
         const ob = onB && b && b.visible !== false ? b.opacity ?? 1 : 0;
         base.opacity = b ? lerp(oa, ob, t) : oa * hold;
+        // SPHEREx's balance slides between the two views (through the dust-and-gas sky).
+        if (a && b && (a.balance != null || b.balance != null)) base.balance = lerp(Number(a.balance) || 0, Number(b.balance) || 0, t);
         base.visible = base.opacity > 0.001;
         return base;
       });
@@ -256,6 +382,7 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
       sky.throttledApply();
     }
     for (const tr of extSteps) tr.step(t, raw);
+    if (intoSky) sky?.approach?.(t);
     viewer.renderer.markInteraction();
     viewer.invalidatePick();
   }
@@ -270,6 +397,8 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
     st.group = to.group ?? st.group;
     st.view.mode = to.view.mode;
     viewer.controls.mode = to.view.mode === "sky" ? "sky" : "galactic";
+    // (A view that turns is reached wherever the turning has brought the camera.)
+    if (orbitB) poseB.yaw += orbitYaw;
     if (!keepCamera) Object.assign(viewer.renderer.camera.pose, clonePose(poseB));
     st.view.pose = viewer.renderer.camera.pose;
     const anchorChanged = JSON.stringify(st.view.anchor || null) !== JSON.stringify(anchorB || null);
@@ -295,6 +424,16 @@ export function makeTransition(viewer, sky, target, { keepCamera = false } = {})
   }
 
   return { step, finish, modeChange, keepCamera, from, to };
+}
+
+// The widest a Sky move zooms out on its way (degrees).
+const SKY_ARC_MAX_FOV = 100;
+
+/** The angle (degrees) between the gazes of two poses. */
+function gazeAngle(a, b) {
+  const dir = (p) => [Math.cos(p.pitch) * Math.cos(p.yaw), Math.cos(p.pitch) * Math.sin(p.yaw), Math.sin(p.pitch)];
+  const u = dir(a), w = dir(b);
+  return Math.acos(clamp(u[0] * w[0] + u[1] * w[1] + u[2] * w[2], -1, 1)) * 180 / Math.PI;
 }
 
 const GLIDING_TRACE_FIELDS = ["cmin", "cmax", "flowRate", "flowPeriod", "flowTail", "flowRail"];

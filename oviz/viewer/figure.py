@@ -167,7 +167,7 @@ class OvizFigure:
     def __init__(self, scene_spec: dict[str, Any] | None = None, *, bundle: Bundle | None = None,
                  theme: str = "dark", title: str | None = None, mode: str = "focus",
                  ar_model: str | None = None, camera_anchor: str | None = None,
-                 lsr_origin: bool = True, embed: bool = False, **_legacy_options: Any):
+                 lsr_origin: bool = True, embed: bool = False, deck: Any = None, **_legacy_options: Any):
         if bundle is None and scene_spec is None:
             raise ValueError("OvizFigure needs a scene_spec or a bundle")
         #: Mode the figure opens in: one of :data:`VIEWER_MODES`.
@@ -189,6 +189,8 @@ class OvizFigure:
         #: passes ``?padding=top,right,bottom,left`` (CSS px) or calls
         #: ``setPadding`` so the view centres in the uncovered part.
         self.embed = bool(embed)
+        #: An :class:`oviz.slides.Deck` presented in the figure (or None).
+        self.deck = deck
         self.scene_spec = scene_spec
         self._bundle = bundle
         self._bundle_key: str | None = None
@@ -199,12 +201,14 @@ class OvizFigure:
     def bundle(self) -> Bundle:
         """The compiled bundle (recompiled if the scene spec's content changed)."""
 
-        if self.scene_spec is None:
-            return self._bundle
-        key = _spec_fingerprint(self.scene_spec)
-        if self._bundle is None or key is None or key != self._bundle_key:
-            self._bundle = compile_scene_spec(self.scene_spec)
-            self._bundle_key = key
+        if self.scene_spec is not None:
+            key = _spec_fingerprint(self.scene_spec)
+            if self._bundle is None or key is None or key != self._bundle_key:
+                self._bundle = compile_scene_spec(self.scene_spec)
+                self._bundle_key = key
+        if self.deck is not None:
+            # Re-attached each time, so edits to the deck after compiling count.
+            self.deck.attach(self._bundle)
         return self._bundle
 
     # Mirror the classic figure's API so callers can switch transparently.

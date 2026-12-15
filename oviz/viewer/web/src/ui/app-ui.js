@@ -2,15 +2,16 @@
 
 import { h, icon, iconButton, kbd, isEditable, controlConsumesKey, MOD, downloadBlob, copyTextLater, clear, localStorageGet, localStorageSet } from "./dom.js";
 import { slider, toggle, miniSeg, installTooltips, createToasts } from "./controls.js";
-import { LayersPanel, flowRamp } from "./layers.js";
+import { LayersPanel, flowRamp, meshRamp } from "./layers.js";
 import { flowStyle } from "../layers/flow.js";
+import { meshStyle } from "../layers/meshes.js";
 import { TimelineDock } from "./dock.js";
 import { Inspector } from "./inspector.js";
 import { Palette } from "./palette.js";
 import { lutGradient } from "../core/color.js";
 import { rafThrottle } from "../core/emitter.js";
 import { formatAngle, formatDistance, clamp } from "../core/math.js";
-import { clonePose } from "../engine/camera.js";
+import { clonePose, lerpStage, stageState } from "../engine/camera.js";
 import { anchorLabel } from "../engine/anchor.js";
 import { autoOrbitRate, initialViewerState, skyStartView, volumeColormap, volumeColorField } from "../app/state.js";
 import { keyMotion } from "../engine/controls.js";
@@ -36,18 +37,26 @@ import { BirthTreePlugin } from "./birthtree.js";
 import { SfhPlugin } from "./sfh.js";
 import { ActionsPlugin } from "./actions.js";
 import { AxesPlugin } from "./axes.js";
+import { SlidesPlugin } from "./slides.js";
+import { PlotWidgetsPlugin } from "./plot-widgets.js";
+import { TextPlugin } from "./text.js";
 
 export function mountUI(root, viewer) {
   const ui = new AppUI(root, viewer);
   if (viewer.manifest.sky?.enabled) ui.use(new SkyPlugin());
   ui.use(new FilterPlugin());
   ui.use(new AnnotatePlugin());
+  // Text over the figure, saved with the views (Shift+T).
+  ui.use(new TextPlugin());
   ui.use(new LassoPlugin());
   ui.use(new FlowPlugin());
+  // Slides take their keys before the saved views (N is their notes).
+  ui.use(new SlidesPlugin());
   ui.use(new StoryPlugin());
   ui.use(new RecorderPlugin());
   ui.use(new BirthTreePlugin());
   ui.use(new SfhPlugin());
+  ui.use(new PlotWidgetsPlugin());
   ui.use(new ActionsPlugin());
   ui.use(new AxesPlugin());
   ui.layers.render();
@@ -92,6 +101,22 @@ class AppUI {
     this.widgets = new WidgetHost(this);
     this.widgets.onChange(() => { this.widgetsBtn.hidden = !this.widgets.available().length; });
     viewer.stateExtensions.set("widgets", { capture: () => this.widgets.capture(), apply: (s) => this.widgets.apply(s) });
+    // Where a view's scene centres when its panels cover part of the window; it glides with the camera.
+    // It belongs to the slide: in force while the slide's content shows (see syncSlideContent).
+    this.slideStage = null;
+    this.slideContentShown = true;
+    viewer.stateExtensions.set("stage", {
+      capture: () => stageState(this.slideStage),
+      apply: (s) => this.setSlideStage(s),
+      transition: (a, b) => ({ step: (t) => this.setSlideStage(lerpStage(a, b, t)) }),
+    });
+    // The stage's veil: where a view's words and plots sit, the scene recedes.
+    this.stageVeil = h("div", { class: "ov-stage-veil", "aria-hidden": "true", hidden: true });
+    (viewer.container || viewer.canvas.parentElement).append(this.stageVeil);
+    const paintVeil = rafThrottle(() => this.paintStageVeil());
+    viewer.on("stage", paintVeil);
+    viewer.on("padding", paintVeil);
+    window.addEventListener("resize", paintVeil);
     this.layout = new LayoutManager(this);
     this.overlays = new Set();
     this.idle = new IdleFade(this);
@@ -312,7 +337,6 @@ class AppUI {
   firstRunHint() {
     const story = this.plugins.find((p) => p.name === "states");
     if (story?.readOnly || localStorageGet("oviz.hint.v1")) return;
-    localStorageSet("oviz.hint.v1", "1");
     const touch = window.matchMedia?.("(pointer: coarse)").matches;
     // Only figures with clusters (objects with ages) have details to click.
     const sun = this.manifest.world?.sunTrace;
@@ -320,7 +344,12 @@ class AppUI {
     const text = touch
       ? `Drag to orbit · pinch to zoom${clusters ? " · tap a cluster for details" : ""}`
       : `Drag to orbit · scroll to zoom${clusters ? " · click a cluster for details" : ""}`;
-    setTimeout(() => this.toast(text, { icon: icon("info"), ms: 5200 }), 1600);
+    setTimeout(() => {
+      // Not over a talk: presenting, the screen belongs to the speaker.
+      if (this.root.dataset.presenting === "true") return;
+      localStorageSet("oviz.hint.v1", "1");
+      this.toast(text, { icon: icon("info"), ms: 5200 });
+    }, 1600);
   }
 
   /**
@@ -332,6 +361,8 @@ class AppUI {
     const v = this.viewer;
     const story = this.plugins.find((p) => p.name === "states");
     if (story?.readOnly || this.manifest.states?.apply_first_on_load || v.state.view.mode !== "3d") return;
+    // A deck that opens presenting starts on its first slide's view.
+    if (this.slides?.presenting) return;
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const home = clonePose(v.pose);
     const start = clonePose(home);
@@ -356,6 +387,11 @@ class AppUI {
           return;
         }
       }
+    }
+    // "&p=n" alone opens presenting the figure's own views from view n.
+    if (hv.present && !hv.views && story?.project.items.length) {
+      story.present(true, { startAt: Math.min(hv.present, story.project.items.length) - 1, instant: true });
+      return;
     }
     // A link with the whole State: rebuilt over the figure's opening State
     // and applied exactly, like a saved view.
@@ -481,6 +517,42 @@ class AppUI {
 
   get narrow() {
     return this.root.clientWidth <= 720;
+  }
+
+  /** Darken the part of the view a stage covers, fading out at its edge. */
+  setSlideStage(stage) {
+    this.slideStage = stageState(stage);
+    this.viewer.setStage(this.slideContentShown ? this.slideStage : null);
+  }
+
+  /**
+   * A slide's words, plots, fade, veil and room show while it is presented or
+   * its words are edited (and in a page that embeds the figure); exploring
+   * shows the figure alone.
+   */
+  syncSlideContent() {
+    const story = this.plugins.find((p) => p.name === "states");
+    const show = !!(story?.presenting || this.text?.active || this.manifest.viewer?.embed);
+    this.root.dataset.slideContent = String(show);
+    if (show === this.slideContentShown) return;
+    this.slideContentShown = show;
+    this.viewer.setStage(show ? this.slideStage : null);
+  }
+
+  paintStageVeil() {
+    const el = this.stageVeil;
+    const cam = this.viewer.renderer.camera;
+    const s = cam.stage, p = cam.usedPadding();
+    const w = cam.width - p.left - p.right, h = cam.height - p.top - p.bottom;
+    const shade = "rgba(0, 0, 0, 0.72)", clear = "rgba(0, 0, 0, 0)", fade = 160;
+    const edge = (dir, px) => `linear-gradient(${dir}, ${shade} 0px, ${shade} ${Math.max(0, px - fade * 0.65).toFixed(0)}px, ${clear} ${(px + fade * 0.35).toFixed(0)}px)`;
+    const layers = [];
+    if (s.left > 1e-3) layers.push(edge("to right", p.left + s.left * w));
+    if (s.right > 1e-3) layers.push(edge("to left", p.right + s.right * w));
+    if (s.top > 1e-3) layers.push(edge("to bottom", p.top + s.top * h));
+    if (s.bottom > 1e-3) layers.push(edge("to top", p.bottom + s.bottom * h));
+    el.style.background = layers.join(", ");
+    el.hidden = !layers.length;
   }
 
   select(hit, { recordUndo = true } = {}) {
@@ -1029,7 +1101,8 @@ class AppUI {
   // ------------------------------------------------------------- HUD
 
   updateScale() {
-    const sb = this.viewer.scaleBar(110);
+    // Presenting, the bar is twice as long (see 60-story.css).
+    const sb = this.viewer.scaleBar(this.root?.dataset.presenting === "true" ? 220 : 110);
     if (!sb) return;
     this.scaleBar.style.width = `${Math.max(24, sb.px).toFixed(0)}px`;
     if (sb.unit === "deg") {
@@ -1062,6 +1135,14 @@ class AppUI {
         const fs = flowStyle(trace, st);
         const F = trace.flow;
         bars.push({ dot: trace.legendColor, title: `${trace.name} · ${F.colorLabel}${F.unit ? ` (${F.unit})` : ""}`, name: fs.colormap, lo: fs.range[0], hi: fs.range[1] });
+        continue;
+      }
+      // A curved mesh coloured by value, while it shows.
+      const meshLut = st.visible && trace.mesh ? meshRamp(trace, st, this.luts) : null;
+      if (meshLut && !(v.state.view.mode === "sky" && trace.skyHidden) && (!trace.presentDayOnly || Math.abs(v.timeline.time) < 1)) {
+        const ms = meshStyle(trace, st);
+        const M = trace.mesh;
+        bars.push({ dot: trace.legendColor, title: `${trace.name} · ${M.colorLabel}${M.unit ? ` (${M.unit})` : ""}`, name: ms.colormap, lo: ms.range[0], hi: ms.range[1] });
         continue;
       }
       const cb = trace.colorBy;
@@ -1432,6 +1513,11 @@ class AppUI {
         run: () => this.setCameraAnchor(k),
       })),
       ...(tl.count > 1 ? [{ title: v.state.global.trails > 0 ? "Hide motion trails" : "Show motion trails", icon: "trail", shortcut: "J", keywords: "streaks motion history comet", run: () => this.toggleTrails() }] : []),
+      ...(tl.count > 1 && v.world.coRotationRate ? [{
+        title: v.state.global.coRotate > 0.5 ? "Stop turning the view with the Galaxy" : "Turn the view with the Galaxy (co-rotating)",
+        icon: "orbit", keywords: "co-rotating corotating frame rotation galactic lsr rotate",
+        run: () => v.setGlobal({ coRotate: v.state.global.coRotate > 0.5 ? 0 : 1 }),
+      }] : []),
       { title: "Hide interface (zen)", icon: "expand", shortcut: "Z", run: () => this.setZen(this.root.dataset.zen !== "true") },
       { title: this.mode === "focus" ? "Detailed mode" : "Focus mode", sub: this.mode === "focus" ? MODES[1].desc : MODES[0].desc, icon: "sidebar", shortcut: "U", keywords: "mode layout panels simple minimal focus detailed", run: () => this.toggleMode() },
       { title: "Keyboard shortcuts", icon: "keyboard", shortcut: "?", run: () => this.showHelp() },
@@ -1450,7 +1536,7 @@ class AppUI {
 
   stateItems() {
     const p = this.plugins.find((x) => x.name === "states");
-    return p ? p.paletteItems() : [];
+    return [...(this.slides?.paletteItems() || []), ...(p ? p.paletteItems() : [])];
   }
 
   layerItems() {
@@ -1622,6 +1708,10 @@ class AppUI {
       if (controlConsumesKey(e)) return;
       // Annotating, its keys (Esc, ⌫, ⌘Z…) come first.
       if (this.annotate?.handleKey(e)) { e.preventDefault(); return; }
+      // So do text mode's (Esc, ⌫, arrows on a selected box, ⌘Z…).
+      if (this.text?.handleKey(e)) { e.preventDefault(); return; }
+      // Showing slides, their keys come next (before the fly keys: S and E are theirs).
+      if (this.slides?.handleKey(e)) { e.preventDefault(); return; }
       const mod = e.metaKey || e.ctrlKey;
       const k = e.key;
       const lower = k.length === 1 ? k.toLowerCase() : k;
@@ -1700,6 +1790,8 @@ class AppUI {
             this.plugins.find((p) => p.name === "lasso")?.clear();
             break;
           }
+          // Last, off the view you are on: its words and plots leave the figure.
+          if (this.plugins.find((p) => p.name === "states")?.leave()) break;
           handled = false;
           break;
         // ---- additions (keys the classic viewer did not use)

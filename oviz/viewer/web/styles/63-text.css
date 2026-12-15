@@ -1,0 +1,132 @@
+/* ------------------------------------------------------------ text
+   Words over the figure (text.js): titles, captions and notes that saved
+   views carry. The layer sits over the 3D view and under the interface;
+   sizes are set per box from the view's scale. */
+
+.ov-text-layer { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
+/* A view's fade: the scene recedes behind its words (over the scene and the stage veil, under the words). */
+.ov-text-fade { position: absolute; inset: 0; z-index: 2; pointer-events: none; background: #000; }
+.ov-text-fade[hidden] { display: none; }
+.ov-text-box {
+  position: absolute; left: 0; top: 0; box-sizing: border-box;
+  font: 450 32px/1.28 var(--ov-font); color: #f5f7fa; letter-spacing: 0.002em;
+  overflow-wrap: anywhere; pointer-events: none; will-change: transform, opacity;
+  text-shadow: 0 1px 14px rgba(0, 0, 0, 0.75), 0 0 2px rgba(0, 0, 0, 0.6);
+}
+.ov-text-inner { display: block; min-height: 1.28em; outline: none; }
+.ov-text-inner ul, .ov-text-inner ol { margin: 0; padding-left: 1.15em; }
+.ov-text-inner li { margin: 0 0 0.3em; }
+.ov-text-inner li::marker { color: var(--ov-accent); }
+.ov-text-inner p, .ov-text-inner div { margin: 0; }
+.ov-text-inner small { font-size: 0.66em; opacity: 0.86; }
+.ov-text-inner a { color: var(--ov-sky); text-decoration: underline; text-underline-offset: 0.18em; pointer-events: auto; }
+.ov-text-box[data-panel="true"] {
+  padding: 0.55em 0.75em; border-radius: 0.5em; text-shadow: none;
+  background: rgba(7, 9, 13, 0.62);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15);
+  border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: 0 18px 50px rgba(0, 0, 0, 0.4);
+}
+
+/* A 3D box's point, and a hairline to it when the box hangs away from it. */
+.ov-text-dot {
+  position: absolute; left: 0; top: 0; width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
+  border-radius: 50%; background: #fff; box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.6); pointer-events: none;
+}
+.ov-text-leader {
+  position: absolute; left: 0; top: 0; height: 1px; transform-origin: 0 50%; pointer-events: none;
+  background: rgba(255, 255, 255, 0.72); box-shadow: 0 0 2px rgba(0, 0, 0, 0.7);
+}
+
+/* ---- text mode */
+.ov-root[data-text-mode="true"] .ov-text-box { pointer-events: auto; cursor: move; }
+.ov-root[data-text-mode="true"] .ov-text-box:hover { outline: 1.5px dashed rgba(255, 210, 122, 0.55); outline-offset: 4px; }
+.ov-text-box[data-selected="true"], .ov-root[data-text-mode="true"] .ov-text-box[data-selected="true"]:hover {
+  outline: 1.5px solid var(--ov-accent); outline-offset: 4px;
+}
+.ov-text-box[data-editing="true"], .ov-text-box[data-editing="true"] .ov-text-inner { cursor: text; }
+.ov-text-box[data-editing="true"] .ov-text-inner { caret-color: var(--ov-accent); user-select: text; -webkit-user-select: text; }
+.ov-text-box[data-editing="true"][data-empty="true"] .ov-text-inner::before { content: attr(data-placeholder); opacity: 0.45; pointer-events: none; }
+.ov-text-handle {
+  position: absolute; top: 50%; width: 8px; height: 22px; margin-top: -11px; border-radius: 4px; cursor: ew-resize; pointer-events: auto;
+  background: #fff; border: 1.5px solid var(--ov-accent); box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+}
+.ov-text-handle[data-handle="w"] { left: -9px; }
+.ov-text-handle[data-handle="e"] { right: -9px; }
+/* A box kept on new views: two small stacked squares by its outline's corner, in text mode. */
+.ov-root[data-text-mode="true"] .ov-text-box[data-keep="true"]:hover::after,
+.ov-root[data-text-mode="true"] .ov-text-box[data-keep="true"][data-selected="true"]::after {
+  content: ""; position: absolute; top: -12px; right: -12px; width: 6px; height: 6px; border-radius: 1.5px; pointer-events: none;
+  background: var(--ov-accent); box-shadow: 3px -3px 0 -0.5px rgba(255, 210, 122, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+.ov-root[data-text-mode="true"] .ov-text-dot {
+  width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; background: var(--ov-accent); pointer-events: auto; cursor: grab;
+}
+.ov-text-guide { position: absolute; left: 0; top: 0; background: rgba(255, 210, 122, 0.8); pointer-events: none; }
+.ov-text-guide[data-axis="x"] { width: 1px; height: 100%; }
+.ov-text-guide[data-axis="y"] { width: 100%; height: 1px; }
+
+/* The bar at the top: add text, undo, done (where the annotate bar sits). */
+.ov-text-bar {
+  position: absolute; z-index: 6;
+  top: calc(var(--ov-gutter) + var(--ov-safe-top));
+  left: var(--ov-mid-x); transform: translateX(-50%);
+  display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 14px;
+  background: var(--ov-surface-strong); box-shadow: var(--ov-shadow-sm), var(--ov-highlight);
+  max-width: calc(100vw - 2 * var(--ov-gutter)); overflow-x: auto;
+}
+.ov-text-bar .ov-btn { gap: 4px; padding: 0 9px 0 7px; }
+.ov-text-bar .ov-btn .ov-icon, .ov-text-bar .ov-btn .ov-icon svg { width: 14px; height: 14px; }
+.ov-text-bar .ov-ibtn:disabled { opacity: 0.35; pointer-events: none; }
+.ov-text-hint {
+  position: absolute; z-index: 5;
+  top: calc(var(--ov-gutter) + var(--ov-safe-top) + 50px);
+  left: var(--ov-mid-x); transform: translateX(-50%);
+  max-width: min(90%, 560px); pointer-events: none; text-align: center;
+  font: 500 11.5px/1.3 var(--ov-font); color: var(--ov-on-sky); text-shadow: var(--ov-on-sky-shadow);
+}
+@media (min-width: 721px) {
+  [data-oviz-mode="detailed"] .ov-text-bar { top: calc(var(--ov-gutter) + 58px + var(--ov-safe-top)); }
+  [data-oviz-mode="detailed"] .ov-text-hint { top: calc(var(--ov-gutter) + 108px + var(--ov-safe-top)); }
+  .ov-root[data-text-mode="true"] .ov-toasts { top: calc(var(--ov-gutter) + 76px + var(--ov-safe-top)); }
+}
+/* In text mode a message passes under the bar of the box being edited, never over it. */
+.ov-root[data-text-mode="true"] .ov-toasts { z-index: 6; }
+
+/* The small bar by the selected box. */
+.ov-text-fmt {
+  position: absolute; left: 0; top: 0; z-index: 7; display: grid; gap: 2px; padding: 4px; border-radius: 12px;
+  background: var(--ov-surface-strong); box-shadow: var(--ov-shadow), var(--ov-highlight);
+  max-width: calc(100vw - 16px);
+}
+.ov-text-fmt-row { display: flex; align-items: center; gap: 1px; overflow-x: auto; }
+.ov-text-fmt-btn { width: 30px; height: 30px; border-radius: 8px; font: 650 14px/1 var(--ov-font); }
+.ov-text-fmt-btn[aria-pressed="true"] { color: var(--ov-accent); background: var(--ov-accent-soft); }
+.ov-text-fmt-btn:disabled { opacity: 0.35; pointer-events: none; }
+/* Alignment: the words in their box, boxes to the view or each other, even spacing. */
+.ov-text-aligns { display: flex; align-items: center; gap: 1px; padding: 2px 0 0; }
+.ov-text-fade-menu .ov-pop-body { min-width: 220px; }
+.ov-text-presets { display: flex; gap: 1px; }
+.ov-text-preset {
+  all: unset; box-sizing: border-box; cursor: pointer; height: 28px; padding: 0 9px; border-radius: 8px;
+  font: 550 12px/28px var(--ov-font); color: var(--ov-text-2); white-space: nowrap;
+}
+.ov-text-preset:hover { background: var(--ov-hover); color: var(--ov-text); }
+.ov-text-preset:focus-visible { outline: 2px solid var(--ov-accent-line); }
+.ov-text-preset[aria-checked="true"] { background: var(--ov-accent-soft); color: var(--ov-accent); }
+.ov-text-a { font: 650 16px/1 var(--ov-font); }
+.ov-text-a--small { font-size: 11px; }
+.ov-text-font-glyph { font: 600 12.5px/1 var(--ov-font); }
+.ov-text-colordot { display: block; width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.4); }
+.ov-text-swatches { display: flex; align-items: center; gap: 7px; padding: 4px 6px; }
+.ov-text-swatch {
+  all: unset; cursor: pointer; width: 20px; height: 20px; border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.4), 0 0 0 1px rgba(0, 0, 0, 0.45); transition: transform 120ms;
+}
+.ov-text-swatch:hover { transform: scale(1.12); }
+.ov-text-swatch:focus-visible { outline: 2px solid var(--ov-accent-line); outline-offset: 2px; }
+.ov-text-custom-color { width: 30px; height: 22px; padding: 0; border: 1px solid var(--ov-line-strong); border-radius: 6px; background: none; cursor: pointer; }
+.ov-text-btn[aria-pressed="true"] { color: var(--ov-text); background: var(--ov-active); }
+
+@media (max-width: 720px) {
+  .ov-text-hint { display: none; }
+}

@@ -60,6 +60,7 @@ uniform int uHasAux;
 uniform int uHasAge;
 uniform float uPickMinPx;
 uniform float uMemberFade;
+uniform float uIsolate;
 uniform vec2 uLassoMix;
 
 // The lasso: y is the object's level in the selection (1 shown, ½ dimmed,
@@ -133,7 +134,9 @@ void main() {
   // 8 / 16, for the CPU's readers) draws through aLasso, which can blend;
   // dimmed by both counts once.
   int st = int(aState + 0.5);
-  float bitW = (st & 66) != 0 ? 0.0 : (st & 33) != 0 ? uDimOpacity : 1.0;
+  float bitW = (st & 2) != 0 ? 0.0 : (st & 33) != 0 ? uDimOpacity : 1.0;
+  // (What an isolating annotation leaves out fades as the annotation takes hold.)
+  if ((st & 64) != 0) bitW *= 1.0 - uIsolate;
   eff *= min(bitW, lassoWeight(aLasso));
   if ((st & 4) != 0) eff *= 1.0 - uMemberFade;
   vec4 center = uViewProj * vec4(p.xyz + uOffset, 1.0);
@@ -281,6 +284,7 @@ uniform float uWidthPx;
 uniform float uDimOpacity;
 uniform int uHasAge;
 uniform float uMemberFade;
+uniform float uIsolate;
 uniform highp sampler2D uAuxTex;     // per-frame opacity, colour value
 uniform int uAuxFrames;
 uniform int uHasAux;
@@ -331,7 +335,9 @@ void main() {
   }
   float eff = opacity * uOpacityScale * pres;
   int st = int(aState + 0.5);
-  float bitW = (st & 66) != 0 ? 0.0 : (st & 33) != 0 ? uDimOpacity : 1.0;
+  float bitW = (st & 2) != 0 ? 0.0 : (st & 33) != 0 ? uDimOpacity : 1.0;
+  // (What an isolating annotation leaves out fades as the annotation takes hold.)
+  if ((st & 64) != 0) bitW *= 1.0 - uIsolate;
   eff *= min(bitW, lassoWeight(aLasso));
   if ((st & 4) != 0) eff *= 1.0 - uMemberFade;
   if (uHasAge == 1 && aStatic.z == aStatic.z && aStatic.z > -1e29) {
@@ -699,6 +705,7 @@ export class PointsLayer {
     prog.f("uMinPx", 1.25 * frame.dpr);
     prog.f("uPickMinPx", PICK_MIN_PX * frame.dpr);
     prog.f("uMemberFade", global.memberFade ?? 0);
+    prog.f("uIsolate", global.isolate ?? 1);
     prog.v2("uLassoMix", this.lassoMix[0], this.lassoMix[1]);
   }
 
@@ -747,6 +754,7 @@ export class PointsLayer {
     prog.f("uFrame", p.frame).f("uTime", p.time).f("uSpan", tr.span).f("uMyrPerFrame", tr.myrPerFrame);
     prog.f("uWidthPx", (1.2 + 0.8 * Math.min(p.pointSize, 3)) * frame.dpr);
     prog.f("uMemberFade", p.memberFade ?? 0);
+    prog.f("uIsolate", p.isolate ?? 1);
     prog.v2("uLassoMix", this.lassoMix[0], this.lassoMix[1]);
     prog.f("uStrength", Math.min(1.6, 0.55 + 0.35 * p.glow));
     for (const batch of this.batches) {

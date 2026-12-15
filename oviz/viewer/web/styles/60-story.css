@@ -74,34 +74,143 @@
 .ov-story-add:hover { color: var(--ov-accent); border-color: var(--ov-accent-line); background: var(--ov-accent-soft); }
 
 /* --------------------------------------------------------- presentation */
+/* The presenter lies over the whole stage and takes no clicks itself: one
+   sentence at the top, the buttons and the way out at the bottom. */
 .ov-present {
-  position: absolute; left: var(--ov-mid-x);
-  bottom: calc(var(--ov-gutter) * 1.5 + var(--ov-safe-bottom));
-  transform: translateX(-50%);
-  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
-  width: min(760px, calc(100vw - 2 * var(--ov-gutter)));
-  padding: 12px 12px 12px 12px;
-  border-radius: 20px;
-  z-index: 20;
-  transition: opacity 320ms var(--ov-ease), transform 360ms var(--ov-ease), visibility 0s linear 0s;
+  position: absolute; inset: 0; z-index: 20; pointer-events: none;
+  transition: opacity 320ms var(--ov-ease), visibility 0s linear 0s;
 }
 .ov-present[data-open="false"] {
-  opacity: 0; transform: translateX(-50%) translateY(20px); pointer-events: none; visibility: hidden;
-  transition: opacity 320ms var(--ov-ease), transform 360ms var(--ov-ease), visibility 0s linear 360ms;
+  opacity: 0; visibility: hidden;
+  transition: opacity 320ms var(--ov-ease), visibility 0s linear 320ms;
 }
-.ov-present .ov-ibtn { width: 44px; height: 44px; background: var(--ov-hover); }
-.ov-present .ov-ibtn:hover { background: var(--ov-active); }
-.ov-present-text { display: grid; gap: 5px; justify-items: center; text-align: center; min-width: 0; }
-.ov-present-title { font: 680 17px/1.25 var(--ov-font-display); letter-spacing: -0.01em; max-width: 100%; }
-.ov-present-caption { font: 450 13px/1.5 var(--ov-font); color: var(--ov-text-2); max-width: 62ch; user-select: text; -webkit-user-select: text; }
+/* A soft shade behind the sentence keeps it readable over a bright sky. */
+.ov-present::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 24%;
+  background: linear-gradient(rgba(0, 0, 0, 0.62), rgba(0, 0, 0, 0));
+  transition: opacity 420ms var(--ov-ease);
+}
+/* A talk (views with their own words): while the pointer rests, the
+   progress and key give way to the view; the scale bar always stays. */
+.ov-root[data-presenting="true"][data-talk-idle="true"] .ov-present-progress,
+.ov-root[data-presenting="true"][data-talk-idle="true"] .ov-legend { opacity: 0 !important; pointer-events: none !important; transition: opacity 420ms var(--ov-ease); }
+/* Presenting: a scale bar that reads from the back of the room (3D and Sky). */
+.ov-root[data-presenting="true"] .ov-scale { gap: 7px; }
+.ov-root[data-presenting="true"] .ov-scale-label { font-size: 22px; font-weight: 600; }
+.ov-root[data-presenting="true"] .ov-scale-bar { height: 9px; border-width: 0 3px 3px; border-color: rgba(255, 255, 255, 0.95); }
+.ov-root[data-presenting="true"] .ov-scale-sub { display: none; }
+/* Views with their own text: the buttons show while the pointer moves. */
+.ov-present[data-open="true"][data-quiet="true"][data-idle="true"] :is(.ov-present-controls, .ov-present-exit) {
+  opacity: 0; pointer-events: none;
+}
+/* A view with its own words has no sentence, and no shade for one. */
+.ov-present[data-own-words="true"] .ov-present-text { display: none; }
+.ov-present[data-own-words="true"]::before { opacity: 0; }
+/* Nor has a view with nothing to say (no caption, in a story that shows no names). */
+.ov-present[data-silent="true"]::before { opacity: 0; }
+.ov-present-text {
+  position: absolute; left: var(--ov-mid-x); top: calc(22px + var(--ov-safe-top));
+  width: calc(100% - 96px); transform: translateX(-50%);
+  display: grid; gap: 6px; justify-items: center; text-align: center; min-width: 0;
+}
+.ov-present-title, .ov-present-caption {
+  max-width: none; color: #fff; letter-spacing: -0.005em; text-wrap: balance;
+  font: 560 clamp(17px, 1.6vw, 31px)/1.3 var(--ov-font-display);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9), 0 0 18px rgba(0, 0, 0, 0.7);
+}
+:is(.ov-present-title, .ov-present-caption)[hidden] { display: none; }
+/* A word of the sentence in the colour of the layer it names. */
+.ov-word { font-weight: 650; }
+/* Previous, play or pause, and next: a row just above the progress bars. */
+.ov-present-controls {
+  position: absolute; left: var(--ov-mid-x); bottom: calc(32px + var(--ov-safe-bottom));
+  transform: translateX(-50%); display: flex; align-items: center; gap: 12px;
+  pointer-events: auto; transition: opacity 320ms var(--ov-ease);
+}
+.ov-present-btn {
+  display: grid; place-items: center; width: 38px; height: 38px; padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 50%;
+  background: rgba(10, 12, 18, 0.45); color: #fff; opacity: 0.6;
+  transition: opacity var(--ov-dur), background var(--ov-dur);
+}
+.ov-present-btn:hover, .ov-present-btn:focus-visible { opacity: 1; background: rgba(10, 12, 18, 0.7); }
+.ov-present-btn--play { width: 46px; height: 46px; opacity: 0.85; }
+.ov-present-btn svg {
+  width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.ov-present-btn .ov-present-icon--play { fill: currentColor; stroke-width: 1.4; }
+.ov-present-btn[data-playing="true"] .ov-present-icon--play,
+.ov-present-btn:not([data-playing="true"]) .ov-present-icon--pause { display: none; }
 /* Progress segments and the reel replace the dots; kept for assistive tech. */
 .ov-present-dots { display: flex; gap: 6px; margin-top: 3px; flex-wrap: wrap; justify-content: center; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .ov-present-dot { width: 7px; height: 7px; padding: 0; border: 0; border-radius: 50%; background: var(--ov-line-strong); transition: background var(--ov-dur), transform var(--ov-dur); }
 .ov-present-dot:hover { background: var(--ov-text-3); }
 .ov-present-dot[aria-current="step"] { background: var(--ov-accent); transform: scale(1.35); }
-.ov-present-exit { align-self: start; }
-.ov-present-time { font: 550 11.5px/1.2 var(--ov-font); font-variant-numeric: tabular-nums; color: var(--ov-text-3); }
+.ov-present-exit {
+  position: absolute; right: calc(12px + var(--ov-safe-right)); bottom: calc(6px + var(--ov-safe-bottom));
+  opacity: 0.45; pointer-events: auto; transition: opacity var(--ov-dur);
+}
+.ov-present-exit:hover, .ov-present-exit:focus-within { opacity: 1; }
+/* On a narrow screen the progress bars span the width: the way out sits above them. */
+@media (max-width: 720px) { .ov-present-exit { bottom: calc(26px + var(--ov-safe-bottom)); } }
+.ov-present-time {
+  font: 650 clamp(14px, 1.1vw, 21px)/1.2 var(--ov-font); font-variant-numeric: tabular-nums;
+  color: var(--ov-accent); text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
 .ov-present-time[hidden] { display: none; }
+/* Blurring what lies behind a panel is redone on every frame: not while presenting. */
+.ov-root[data-presenting="true"] .ov-glass { -webkit-backdrop-filter: none; backdrop-filter: none; }
+/* A view's own key: what each colour on the map is. It stands in for the
+   figure's key and colour bars, just above the scale bar. */
+.ov-present-key {
+  margin: 0 0 0 2px; padding: 0; list-style: none; display: grid; gap: 0.4em; color: #fff;
+  font: 560 clamp(13px, 1.1vw, 21px)/1.2 var(--ov-font);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9), 0 0 14px rgba(0, 0, 0, 0.8);
+}
+.ov-present-key[hidden], .ov-root:not([data-presenting="true"]) .ov-present-key { display: none; }
+.ov-present-key li { display: flex; align-items: center; gap: 0.55em; }
+.ov-present-key i {
+  width: 0.8em; height: 0.8em; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+}
+.ov-root[data-presenting="true"][data-present-key="true"] :is(.ov-legend, .ov-colorbar) { display: none !important; }
+/* The story's references beside the view that asks for them; the picture
+   moves over to make room. */
+.ov-root :is(.ov-canvas, .ov-labels) { transition: transform 1.3s cubic-bezier(0.4, 0, 0.2, 1); }
+.ov-root[data-presenting="true"][data-present-references="true"] :is(.ov-canvas, .ov-labels) { transform: translateX(-13vw); }
+.ov-present-references {
+  position: absolute; top: 50%; right: calc(48px + var(--ov-safe-right));
+  width: min(340px, 26vw); transform: translateY(-46%);
+  opacity: 0; visibility: hidden; transition: opacity 0.4s, visibility 0s 0.4s;
+  text-align: left; color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  font: 500 clamp(11px, 0.9vw, 16px)/1.35 var(--ov-font);
+  /* A soft dark patch, so the figure's reference lines do not run through the words. */
+  background: rgba(0, 0, 0, 0.72); box-shadow: 0 0 26px 26px rgba(0, 0, 0, 0.72);
+}
+.ov-root[data-presenting="true"][data-present-references="true"] .ov-present-references {
+  opacity: 1; visibility: visible; transition: opacity 0.9s 0.9s;
+}
+.ov-present-references h2 {
+  margin: 0 0 1em; font: 650 0.86em/1.2 var(--ov-font); letter-spacing: 0.12em;
+  text-transform: uppercase; color: rgba(255, 255, 255, 0.55);
+}
+.ov-present-references dl { display: grid; gap: 0.8em; margin: 0; }
+.ov-present-references dt { font-size: 0.82em; color: rgba(255, 255, 255, 0.55); }
+.ov-present-references dd { margin: 0.12em 0 0; }
+/* On a narrow screen they go under the picture instead. */
+@media (max-width: 900px) {
+  .ov-root[data-presenting="true"][data-present-references="true"] :is(.ov-canvas, .ov-labels) { transform: translateY(-9vh); }
+  .ov-present-references {
+    top: auto; right: auto; left: 50%; bottom: calc(92px + var(--ov-safe-bottom));
+    width: min(560px, calc(100% - 28px)); transform: translateX(-50%); font-size: 10.5px;
+    background: rgba(0, 0, 0, 0.88); box-shadow: 0 0 16px 16px rgba(0, 0, 0, 0.88);
+  }
+  .ov-present-references h2 { display: none; }
+  /* The scale bar and the key would lie across them. */
+  .ov-root[data-presenting="true"][data-present-references="true"] .ov-bottom-left { visibility: hidden; }
+  .ov-present-references dl { grid-template-columns: 1fr 1fr; gap: 0.5em 1.2em; }
+}
 /* Presenting keeps the scale bar and colour bars, as the classic viewer did
    (the rest of the bar gives way to the presenter). */
 .ov-root[data-presenting="true"] .ov-bottom.ov-chrome { opacity: 1; transform: none; pointer-events: none; }
@@ -133,7 +242,7 @@
 /* Story progress: one segment per view; the current one fills during the
    flight. The stage is always a night sky, so the bars are plain white. */
 .ov-present-progress {
-  position: absolute; left: var(--ov-mid-x); top: calc(var(--ov-gutter) + var(--ov-safe-top));
+  position: absolute; left: var(--ov-mid-x); bottom: calc(10px + var(--ov-safe-bottom));
   transform: translateX(-50%);
   display: flex; gap: 5px;
   width: min(560px, calc(100vw - 2 * var(--ov-gutter) - 40px));
@@ -141,7 +250,7 @@
   transition: opacity 320ms var(--ov-ease), transform 380ms var(--ov-ease), visibility 0s linear 0s;
 }
 .ov-present-progress[data-open="false"] {
-  opacity: 0; transform: translateX(-50%) translateY(-12px); pointer-events: none; visibility: hidden;
+  opacity: 0; transform: translateX(-50%) translateY(12px); pointer-events: none; visibility: hidden;
   transition: opacity 320ms var(--ov-ease), transform 380ms var(--ov-ease), visibility 0s linear 380ms;
 }
 .ov-present-seg { flex: 1; min-width: 0; height: 18px; padding: 7px 0; border: 0; background: none; }
@@ -154,31 +263,10 @@
 .ov-present-text.ov-anim > :nth-child(2) { animation-delay: 90ms; }
 .ov-present-text.ov-anim > :nth-child(3) { animation-delay: 160ms; }
 
-/* 3D reel of views. */
-.ov-present-reel {
-  position: absolute; left: var(--ov-mid-x); width: 0;
-  bottom: calc(var(--ov-gutter) * 1.5 + var(--ov-safe-bottom) + var(--ov-present-h, 96px) + 16px);
-  height: 96px;
-  perspective: 900px; perspective-origin: 50% 40%;
-  transform-style: preserve-3d;
-  z-index: 19;
-  transition: opacity 420ms var(--ov-ease), transform 520ms var(--ov-ease);
-}
-.ov-present-reel[data-open="false"], .ov-present-reel[data-idle="true"] { opacity: 0; transform: translateY(18px); }
-.ov-present-reel[data-open="false"] .ov-reel-card, .ov-present-reel[data-idle="true"] .ov-reel-card { pointer-events: none !important; }
-.ov-reel-card {
-  position: absolute; left: -76px; top: 0;
-  width: 152px; height: 86px; padding: 0;
-  border-radius: 12px; overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #070a11 center / cover no-repeat;
-  box-shadow: 0 18px 36px -18px rgba(0, 0, 0, 0.95);
-  transition: transform 760ms var(--ov-ease), opacity 760ms var(--ov-ease), border-color 300ms, box-shadow 300ms;
-}
-.ov-reel-card::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 45%, rgba(0, 0, 0, 0.72)); }
-.ov-reel-card[aria-current="step"] { border-color: var(--ov-accent-line); box-shadow: 0 0 0 1px var(--ov-accent-line), 0 20px 44px -16px rgba(0, 0, 0, 0.95); }
-.ov-reel-card b, .ov-reel-card span, .ov-reel-card em { position: absolute; z-index: 1; color: #fff; }
-.ov-reel-card b { left: 8px; top: 7px; font: 700 10px/1 var(--ov-font); opacity: 0.75; }
-.ov-reel-card span { left: 9px; right: 9px; bottom: 7px; text-align: left; font: 600 11.5px/1.2 var(--ov-font); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); }
-.ov-reel-card em { inset: 0; display: grid; place-items: center; font: 650 11px/1 var(--ov-font); font-style: normal; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.45; }
-@media (max-width: 720px) { .ov-present-reel { display: none; } }
+/* Exploring, a slide's words, plots, fade and veil stay out of the way: they
+   show while presenting or editing words (app-ui syncSlideContent). Plots
+   opened by hand from the Widgets menu always show. */
+.ov-root[data-slide-content="false"] .ov-text-layer,
+.ov-root[data-slide-content="false"] .ov-text-fade,
+.ov-root[data-slide-content="false"] .ov-stage-veil,
+.ov-root[data-slide-content="false"] .ov-widget[data-slide="true"] { visibility: hidden; }

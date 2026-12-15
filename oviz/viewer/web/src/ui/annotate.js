@@ -19,6 +19,7 @@ import {
   BOX_EDGES, boxCorners, selectionTest, curveReach, axisRotation, turnEuler, mul3,
 } from "./annotate-model.js";
 import { parseColor } from "../core/color.js";
+import { clamp } from "../core/math.js";
 import { presentDayFade, birthFadeAt } from "../app/timeline.js";
 import { cpuFramePosition, frameOffset } from "../engine/frames.js";
 import { cloneJson } from "../app/state.js";
@@ -75,6 +76,9 @@ export class AnnotatePlugin {
       // A view saved before annotations existed leaves them as they are.
       apply: (d) => {
         this.view = null;
+        // Each view has its own undo: what was drawn on another never comes back here.
+        this.history = [];
+        this.future = [];
         if (d && typeof d === "object") this.setDoc(normalizeAnnotations(d), { history: false, keepSelection: true });
         else this.refresh();
       },
@@ -116,12 +120,12 @@ export class AnnotatePlugin {
     return this.doc.groups.find((g) => g.id === id) || null;
   }
 
-  /** Replace the document (from a State, a link, a draft or undo). */
-  setDoc(doc, { history = true, keepSelection = false } = {}) {
+  /** Replace the document (from a State, a link, a draft or undo). Only a change you make (`edit`) goes into the view you are on. */
+  setDoc(doc, { history = true, keepSelection = false, edit = history } = {}) {
     if (history) this.pushHistory();
     this.doc = doc;
     if (!keepSelection || (this.sel && !this.item(this.sel.id))) this.sel = null;
-    this.changed({ history: false });
+    this.changed({ history: false, edit });
   }
 
   /** Add another document's groups and items (skipping ids already here). */
@@ -129,7 +133,7 @@ export class AnnotatePlugin {
     const merged = mergeInto(cloneJson(this.doc), extra);
     if (merged.items.length === this.doc.items.length) return;
     this.doc = merged;
-    this.changed({ history: false });
+    this.changed({ history: false, edit: false });
   }
 
   pushHistory() {
@@ -138,14 +142,25 @@ export class AnnotatePlugin {
     this.future = [];
   }
 
-  /** Call after every edit: redraws, refreshes the key, panel and draft. */
-  changed({ history = true } = {}) {
+  /** Call after every edit: redraws, refreshes the key, panel and draft, and tells the saved views (the view you are on keeps it). */
+  changed({ history = true, edit = true } = {}) {
     if (history) this.pushHistory();
     this.version++;
     this.timeDependent = annotationsTimeDependent(this.doc);
     this._sceneKey = "";
     this.refresh();
     this.saveDraft();
+    if (edit) this.viewer.emit("content-edit", { key: "annotations" });
+  }
+
+  get story() {
+    return this.ui.plugins.find((p) => p.name === "states");
+  }
+
+  /** The drawing that is the figure's own: on a view, the view keeps what is drawn there. */
+  figureDoc() {
+    const own = this.story?.figureContent?.("annotations");
+    return own === undefined ? this.doc : normalizeAnnotations(own);
   }
 
   refresh() {
@@ -235,6 +250,7 @@ export class AnnotatePlugin {
       this.ui.layers?.render();
       this.ui.legend?.render();
       this.saveDraft();
+      this.viewer.emit("content-edit", { key: "annotations" });
     }
   }
 
@@ -1028,6 +1044,8 @@ export class AnnotatePlugin {
   setActive(on) {
     on = !!on;
     if (on === this.active) return;
+    // Drawing and text mode take turns.
+    if (on) this.ui.text?.setActive(false);
     this.active = on;
     this.ui.root.dataset.annotating = String(on);
     this.ui.setOverlay?.("annotate", on);
@@ -1213,8 +1231,9 @@ export class AnnotatePlugin {
     const batches = v.points?.batches || [];
     const time = v.timeline.time;
     const groupOn = new Map(doc.groups.map((g) => [g.id, g.visible !== false]));
+    // (An annotation fading in or out between two views selects as far as it has come.)
     const active = doc.items.filter((it) => it.select && it.kind !== "text" && it.visible !== false && groupOn.get(it.group)
-      && (it.fade ?? 1) > 0.5 && (!it.present || presentDayFade(time) > 0.5));
+      && (it.fade ?? 1) > 0.001 && (!it.present || presentDayFade(time) > 0.5));
     const key = `${this.version}|${this.view ? this.sceneVersion : 0}|${active.length ? v.timeline.frame : 0}|${batches.length}|${v._gpuGeneration || 0}|${v._pickVersion}`;
     if (key === this._selKey) return;
     this._selKey = key;
@@ -1231,10 +1250,13 @@ export class AnnotatePlugin {
       }
       if (!test) continue;
       const rgb = parseColor(it.color);
-      sel.push({ id: it.id, test, isolate: it.select === "isolate", rgb: rgb.map((x) => Math.round(x * 255)) });
+      sel.push({ id: it.id, test, isolate: it.select === "isolate", fade: clamp(it.fade ?? 1, 0, 1), rgb: rgb.map((x) => Math.round(x * 255)) });
       counts.set(it.id, 0);
     }
     const isolate = sel.some((x) => x.isolate);
+    // What isolation leaves out fades with the annotation (markers, trails and Sky member stars).
+    const isolateFade = isolate ? Math.max(...sel.filter((x) => x.isolate).map((x) => x.fade)) : 1;
+    if (v.isolateFade !== isolateFade) { v.isolateFade = isolateFade; queueMicrotask(() => v.renderer.invalidate()); }
     const sun = v.world?.sunTrace;
     const p = [0, 0, 0], off = [0, 0, 0];
     const frame = v.timeline.frame;
@@ -1263,7 +1285,7 @@ export class AnnotatePlugin {
           // Count what can be seen: shown traces, objects already born.
           if (shown && (!d.ageNow || birthFadeAt(time, d.ageNow[i], fade) > 0.01)) counts.set(s.id, counts.get(s.id) + 1);
           if (s.isolate) kept = true;
-          else { marks[i * 4] = s.rgb[0]; marks[i * 4 + 1] = s.rgb[1]; marks[i * 4 + 2] = s.rgb[2]; marks[i * 4 + 3] = 255; }
+          else { marks[i * 4] = s.rgb[0]; marks[i * 4 + 1] = s.rgb[1]; marks[i * 4 + 2] = s.rgb[2]; marks[i * 4 + 3] = Math.round(255 * s.fade); }
         }
         if (hidden && !kept) hidden[i] = 64;
       }
@@ -1275,6 +1297,9 @@ export class AnnotatePlugin {
     if (changed) {
       v.invalidatePick();
       v.renderer.invalidate();
+      // This runs inside a frame, after the layers that read these bits may
+      // have prepared theirs (Sky member stars): make sure another follows.
+      queueMicrotask(() => v.renderer.invalidate());
     }
   }
 
@@ -1306,7 +1331,7 @@ export class AnnotatePlugin {
 
   /** Annotation groups as key entries (after the data layers). */
   toggleItems() {
-    return this.doc.groups.map((g) => ({ id: `annotation:${g.id}`, kind: "annotation", key: g.id, name: annotGroupName(this.doc, g) }));
+    return this.doc.groups.map((g) => ({ id: `annotation:${g.id}`, kind: "annotation", key: g.id, name: annotGroupName(this.doc, g), inKey: g.inKey !== false }));
   }
 
   groupVisible(id) {
@@ -1475,10 +1500,11 @@ export class AnnotatePlugin {
     let doc;
     try { doc = normalizeAnnotations(JSON.parse(raw)); } catch (_) { return; }
     const backup = this.doc;
-    this.setDoc(doc, { history: false });
+    // (An edit, so the saved views learn the figure's own drawing.)
+    this.setDoc(doc, { history: false, edit: true });
     this.ui.toast(`Your annotations are back (${doc.items.length})`, {
       icon: icon("pen"), ms: 6000,
-      action: { label: "Discard", run: () => { this.setDoc(backup, { history: false }); localStorageSet(this.draftKey(), ""); } },
+      action: { label: "Discard", run: () => { this.setDoc(backup, { history: false, edit: true }); localStorageSet(this.draftKey(), ""); } },
     });
   }
 
@@ -1486,14 +1512,15 @@ export class AnnotatePlugin {
     if (!this.keepsDrafts()) return;
     clearTimeout(this._draftTimer);
     this._draftTimer = setTimeout(() => {
-      const s = JSON.stringify(this.doc);
+      const s = JSON.stringify(this.figureDoc());
       localStorageSet(this.draftKey(), s === this.base ? "" : s);
     }, 400);
   }
 
-  /** Saved figures keep what was drawn (it is part of the figure). */
+  /** Saved figures keep what was drawn on them (a view keeps what was drawn on it). */
   exportManifest(m) {
-    if (this.doc.items.length) m.annotations = cloneJson(this.doc);
+    const doc = this.figureDoc();
+    if (doc.items.length) m.annotations = cloneJson(doc);
     else delete m.annotations;
   }
 }

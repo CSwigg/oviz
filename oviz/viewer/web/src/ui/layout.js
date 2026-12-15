@@ -66,6 +66,7 @@ const LAYOUTS = {
     lm.move(ui.layersBtn, bar);
     if (!ui.statesBtn.hidden) lm.move(ui.statesBtn, bar);
     if (ui.annotate?.button) lm.move(ui.annotate.button, bar);
+    if (ui.text?.button) lm.move(ui.text.button, bar);
     if (ui.hasSky) lm.move(ui.viewToggle, bar);
     lm.move(ui.modeBtn, bar);
     lm.move(ui.moreBtn, bar);

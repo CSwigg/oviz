@@ -4,7 +4,8 @@
 //                              property of the view, so the link opens exactly as sent
 //   &w=<views>                 the saved views (see encodeViewsPart), so the receiver
 //                              gets the same story to explore or present
-//   &p=<n>                     open presenting the views, from view n (1-based)
+//   &p=<n>                     open presenting the views (the link's, else the
+//                              figure's own), from view n (1-based)
 // Links from before x= existed (or written without one) may instead keep:
 //   l=<1|0 per layer>          the layers shown (traces and volumes, in the layers panel's order)
 //   s=<h|d>[o],<trace>:<set>…  a lasso selection: hide (h) or dim (d) the rest, o = its filter off;
@@ -64,7 +65,9 @@ export function decodeViewHash(hash) {
     // A malformed escape in a pasted link must not stop the figure booting.
     try { out[k] = decodeURIComponent(val); } catch (_) { /* ignore this part */ }
   }
-  if (!out.c && !out.t) return null;
+  // ("#p=1" alone opens presenting the figure's own views.)
+  const start = /^\d+$/.test(out.p || "") ? Number(out.p) : 0;
+  if (!out.c && !out.t && !(start >= 1)) return null;
   const view = {};
   if (out.t != null && Number.isFinite(Number(out.t))) view.time = Number(out.t);
   if (out.v) view.mode = out.v === "sky" ? "sky" : "3d";
@@ -100,11 +103,8 @@ export function decodeViewHash(hash) {
   // The whole State: decoded (asynchronously) against the figure's opening State.
   if (out.x && /^1[zj][A-Za-z0-9_-]+$/.test(out.x)) view.state = out.x;
   // The saved views, and whether to open presenting them.
-  if (out.w && /^1[zj][A-Za-z0-9_-]+$/.test(out.w)) {
-    view.views = out.w;
-    const start = /^\d+$/.test(out.p || "") ? Number(out.p) : 0;
-    if (start >= 1) view.present = start;
-  }
+  if (out.w && /^1[zj][A-Za-z0-9_-]+$/.test(out.w)) view.views = out.w;
+  if (start >= 1) view.present = start;
   return view;
 }
 

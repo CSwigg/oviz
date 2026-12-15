@@ -64,8 +64,7 @@
   .ov-story-head { gap: 6px; padding-left: 14px; }
   .ov-story-head .ov-btn .ov-btn-label { display: none; }
   .ov-story-head .ov-btn { width: 36px; height: 36px; padding: 0; }
-  .ov-present { grid-template-columns: auto minmax(0, 1fr) auto; }
-  .ov-present-exit { grid-column: 1 / -1; justify-self: center; }
+  .ov-present-text { width: calc(100% - 28px); }
   .ov-palette { top: calc(10px + var(--ov-safe-top)); border-radius: 16px; }
   .ov-palette-foot { display: none; }
   .ov-toasts { top: calc(58px + var(--ov-safe-top)); }

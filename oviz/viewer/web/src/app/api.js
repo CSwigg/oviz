@@ -14,6 +14,10 @@ export function installApi(root, viewer, ui) {
     // left} in CSS px): the scene centres in the rest. {duration} eases it.
     get padding() { return viewer.padding; },
     setPadding: (p, opts) => viewer.setPadding(p, opts),
+    // A view's stage: the fractions of the window its own plots cover (the
+    // scene centres in the rest; text and controls stay put). Null clears it.
+    get stage() { return viewer.stage; },
+    setStage: (s) => viewer.setStage(s),
     // What the camera orbits, zooms toward and moves with through time:
     // {kind: "lsr" | "sun" | "free"} or {kind: "object", trace, index}.
     get cameraAnchor() { return { ...viewer.anchor }; },
@@ -38,6 +42,9 @@ export function installApi(root, viewer, ui) {
     arModel: (opts) => ui.arModel(opts),
     viewInAr: (opts) => ui.viewInAr(opts),
     get states() { return ui.plugins.find((p) => p.name === "states")?.api(); },
+    // The slide deck: list, goTo(n), next(), previous(), start(), stop(), edit(), deck().
+    get slides() { return ui.slides?.api(); },
+    get text() { return ui.text?.api(); },
     stats: () => ({
       frames: viewer.renderer.frameCount,
       avgFrameMs: viewer.renderer.fps(),

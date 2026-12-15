@@ -6,7 +6,8 @@
 // background. Lives in state.sky.lens, so States keep it.
 
 import { h, icon, iconButton } from "../ui/dom.js";
-import { loadAladin, resolveSurvey } from "./aladin.js";
+import { loadAladin, aladinFromNpm } from "./aladin.js";
+import { surveyResolver } from "./mirrors.js";
 import { formatWavelength, surveyInfo } from "./catalog.js";
 import { wavelengthStops } from "./stack.js";
 import { lbToDir, dirToLb, clamp } from "../core/math.js";
@@ -85,31 +86,41 @@ export class SkyLens {
   async ensureAladin() {
     if (this.aladin || this._starting) return this._starting;
     this._starting = (async () => {
-      const A = await loadAladin();
+      const first = this.state?.survey || "P/DSS2/color";
+      const [A, settled] = await Promise.all([loadAladin(), surveyResolver.resolve(first)]);
+      // (Read again: the survey may have settled before Aladin had loaded.)
+      const where = surveyResolver.peek(first) || settled;
+      const survey = where.url || (await surveyResolver.resolve("P/DSS2/color")).url || "P/DSS2/color";
       const div = document.createElement("div");
       div.className = "ov-aladin ov-aladin-lens";
       div.style.cssText = "position:absolute;inset:0;visibility:hidden;";
       this.plugin.host.append(div);
       this.div = div;
-      const lens = this.state;
       this.aladin = A.aladin(div, {
-        survey: resolveSurvey(lens?.survey || "P/DSS2/color"), fov: 60, target: "0 0", cooFrame: "galactic", projection: "TAN",
+        survey, fov: 60, target: "0 0", cooFrame: "galactic", projection: "TAN",
         showReticle: false, showZoomControl: false, showFullscreenControl: false, showLayersControl: false, showGotoControl: false,
         showShareControl: false, showSimbadPointerControl: false, showCooGridControl: false, showSettingsControl: false,
         showProjectionControl: false, showStatusBar: false, showCooLocation: false, showFrame: false, showFov: false,
         showContextMenu: false, showCooGrid: false, lockNorthUp: true, inertia: false, realFullscreen: false,
+        ...(aladinFromNpm() ? { log: false } : {}),
       });
       try { this.aladin.setProjection?.("TAN"); } catch (_) { /* older API */ }
-      this.survey = resolveSurvey(lens?.survey || "P/DSS2/color");
+      this.survey = survey;
     })();
     return this._starting;
   }
 
+  /** Show survey `id` in the lens (from a mirror while its own server is down). */
   setSurvey(id) {
     if (!this.aladin || !id) return;
-    const url = resolveSurvey(id);
-    if (url === this.survey) return;
-    try { (this.aladin.setImageSurvey || this.aladin.setBaseImageLayer).call(this.aladin, url); this.survey = url; } catch (err) { console.warn("Oviz lens: survey failed", id, err); }
+    this._wanted = id;
+    surveyResolver.resolve(id).then((where) => {
+      if (this._wanted !== id || !this.aladin) return;
+      this.renderChip();
+      const url = where.url;
+      if (!url || url === this.survey) return;
+      try { (this.aladin.setImageSurvey || this.aladin.setBaseImageLayer).call(this.aladin, url); this.survey = url; } catch (err) { console.warn("Oviz lens: survey failed", id, err); }
+    });
   }
 
   renderChip() {
@@ -118,14 +129,26 @@ export class SkyLens {
     const info = surveyInfo(lens.survey);
     const stops = wavelengthStops(this.viewer.state.sky.layers || []);
     const step = (d) => {
+      const n = stops.length;
       const i = stops.findIndex((s) => surveyInfo(s.id).id === info.id);
-      const next = stops[((i < 0 ? 0 : i + d) % stops.length + stops.length) % stops.length];
-      if (next) { lens.survey = next.id; this.setSurvey(next.id); this.renderChip(); this.plugin.changed?.(); }
+      // The next band along, past any with no server answering.
+      for (let k = 1; k <= n; k++) {
+        const next = stops[(((i < 0 ? -d : i) + d * k) % n + n) % n];
+        if (!next || surveyResolver.peek(next.id)?.source === "offline") continue;
+        lens.survey = next.id;
+        this.setSurvey(next.id);
+        this.renderChip();
+        this.plugin.changed?.();
+        return;
+      }
     };
+    // While its own server is down another survey may stand in: say which.
+    const where = surveyResolver.peek(lens.survey);
+    const note = where?.source === "stand-in" ? ` · as ${where.standInShort}` : where?.source === "offline" ? " · offline" : "";
     this.chip.replaceChildren(
       iconButton("stepBack", "Shorter wavelength", () => step(-1), { cls: "ov-lens-btn" }),
       h("span", { class: "ov-lens-label", title: info.note || lens.survey },
-        h("b", null, info.label), Number.isFinite(info.lambda) ? ` · ${formatWavelength(info.lambda)}` : info.band ? ` · ${info.band}` : ""),
+        h("b", null, info.label), Number.isFinite(info.lambda) ? ` · ${formatWavelength(info.lambda)}` : info.band ? ` · ${info.band}` : "", note),
       iconButton("stepFwd", "Longer wavelength", () => step(1), { cls: "ov-lens-btn" }),
       iconButton("close", "Close the lens", () => this.close(), { cls: "ov-lens-btn" }),
     );

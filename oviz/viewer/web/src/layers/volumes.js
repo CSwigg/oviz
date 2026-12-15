@@ -7,11 +7,13 @@
 // with SRC_ALPHA" composite. What changes is the plumbing:
 //   * one analytic fullscreen pass per volume (no proxy box geometry),
 //   * block-max occupancy skipping (precomputed by the compiler),
-//   * half-resolution marching while the view moves, full after it settles,
+//   * a march over a bounded number of pixels, fewer while the view moves
+//     (march.js),
 //   * a cached composite so hovers/labels never re-march the volume,
 //   * time-series layers crossfade between neighbouring times.
 
 import { createProgram, createTexture2D, RenderTarget, FULLSCREEN_VS } from "../engine/gl.js";
+import { marchScale, MarchPace } from "./march.js";
 
 const FRAG = `
 in vec2 vUv;
@@ -231,7 +233,7 @@ void main() { outColor = texture(uTex, vUv); }
 
 // Rebuilt densities kept on the GPU per volume (a 160×160×32 half-float
 // sample is 1.6 MB; the classic runtime kept 24 float32 ones).
-const VOLUME_DATA_CACHE = 32;
+export const VOLUME_DATA_CACHE = 32;
 
 function stretchIndex(name) {
   const s = String(name || "linear").toLowerCase();
@@ -257,6 +259,7 @@ export class VolumesLayer {
     this._cacheKey = "";
     this.lastMarchMs = 0;
     this.quality = 1;
+    this.pace = new MarchPace();
     this.mask = null; // lasso clip: {texture, vp, outside, key}
     // While a State change blends selections: the clip drawn when it began
     // ({} for none), itself part-way from `prev` (held at `prevMix`) when
@@ -521,11 +524,17 @@ export class VolumesLayer {
     const draws = p.volumeDraws || [];
     if (!draws.length) { this._visible = false; return; }
     this._visible = true;
-    // Quality: march at half resolution while the view moves. Large
-    // captures cap the march target (smooth volumes upsample cleanly and a
-    // full 8K float target would need hundreds of MB).
-    let scale = frame.interacting ? Math.min(0.5, this.quality) : this.quality;
+    // Quality: the march covers a bounded number of pixels, fewer while the
+    // view moves and fewer again while frames run late (march.js). A saved
+    // image keeps every pixel, but large captures cap the march target
+    // (smooth volumes upsample cleanly and a full 8K float target would
+    // need hundreds of MB).
+    let scale = this.quality;
     if (frame.capture) scale = Math.min(scale, 4096 / Math.max(frame.width, frame.height));
+    else {
+      const ease = this.pace.frame(frame.now, frame.interacting);
+      scale = marchScale({ pixels: frame.width * frame.height, interacting: frame.interacting, quality: this.quality, ease });
+    }
     const w = Math.max(1, Math.round(frame.width * scale));
     const h = Math.max(1, Math.round(frame.height * scale));
     const key = [frame.camera.version, w, h, p.frame.toFixed(5), p.volumeSignature, frame.width, frame.height, this.maskVersion].join("|");

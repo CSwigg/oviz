@@ -13,6 +13,10 @@ const TEX_W = 1024;
 // A click picks the star, not its glow: the member core's disc, out to where
 // its profile has fallen to a few percent (in sprite radius units).
 export const MEMBER_PICK_CORE = 0.14;
+// The largest a member star is drawn (sprite radius, CSS px), and the part of
+// it up to which a star keeps its true size.
+const MEMBER_MAX_PX = 90;
+const MEMBER_SIZE_KNEE = 0.45;
 
 const VERT = `
 layout(location = 0) in vec2 aCorner;
@@ -29,6 +33,7 @@ uniform float uTime;
 uniform float uInternal;
 uniform float uStarSize;
 uniform float uMinPx;
+uniform float uMaxPx;
 uniform float uReveal;
 out vec2 vUv;
 out vec3 vColor;
@@ -48,6 +53,11 @@ void main() {
   float viewZ = -(uView * vec4(p, 1.0)).z;
   float world = uStarSize * (0.35 + col.a * 1.3);
   float px = world * 0.5 * uViewport.y * uProjY / max(viewZ, 1e-3);
+  // A star stays a star: past the knee its size eases toward a largest one,
+  // so the members of a cluster close to the Sun never swell into discs
+  // (while zooming past them, say).
+  float knee = uMaxPx * ${MEMBER_SIZE_KNEE.toFixed(2)};
+  if (px > knee) px = knee + (uMaxPx - knee) * (1.0 - exp(-(px - knee) / (uMaxPx - knee)));
   float k = 1.0;
   #ifdef PICK
   px = max(px * ${MEMBER_PICK_CORE}, uMinPx * 3.0);
@@ -154,6 +164,8 @@ void main() {
 `;
 
 const QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+// 1 / tan(0.1°): the projection scale of a 0.2° field of view.
+const STAR_GROWTH_MAX_PROJ = 1 / Math.tan((0.1 * Math.PI) / 180);
 
 export class MembersLayer {
   constructor(gl, { count, clusters, position, velocity, valid, offsets }) {
@@ -252,11 +264,13 @@ export class MembersLayer {
   _uniforms(prog, frame) {
     const p = this.params;
     const cam = frame.camera;
-    prog.m4("uViewProj", cam.viewProj).m4("uView", cam.view).f("uProjY", cam.proj[5]);
+    // Stars grow with zoom down to a 0.2° field and keep that size below it,
+    // so a deep zoom on an image is not buried under its member stars.
+    prog.m4("uViewProj", cam.viewProj).m4("uView", cam.view).f("uProjY", Math.min(cam.proj[5], STAR_GROWTH_MAX_PROJ));
     prog.v2("uViewport", frame.width, frame.height);
     prog.tex("uClusterState", this.stateTex).tex("uClusterColor", this.colorTex);
     prog.f("uTime", p.time).f("uInternal", p.internalMotion ? 1 : 0);
-    prog.f("uStarSize", p.starSize).f("uMinPx", p.minPx * frame.dpr).f("uReveal", p.reveal).f("uGlow", p.glow);
+    prog.f("uStarSize", p.starSize).f("uMinPx", p.minPx * frame.dpr).f("uMaxPx", MEMBER_MAX_PX * frame.dpr).f("uReveal", p.reveal).f("uGlow", p.glow);
   }
 
   draw(frame) {

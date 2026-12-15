@@ -6,19 +6,23 @@ import { clamp, v3dist, niceFloor, easeInOutCubic } from "../core/math.js";
 import { Renderer } from "../engine/renderer.js";
 import { Controls } from "../engine/controls.js";
 import { RenderTarget } from "../engine/gl.js";
-import { makePose, clonePose, poseFromEyeTarget, poseTween, forwardFromAngles, anglesFromForward, sanitizePose } from "../engine/camera.js";
+import { makePose, clonePose, poseFromEyeTarget, poseTween, forwardFromAngles, anglesFromForward, sanitizePose, turnPoint, normalizeStage, stageState } from "../engine/camera.js";
 import { LSR_POINT, normalizeAnchor, sameAnchor, inferAnchor } from "../engine/anchor.js";
 import { cpuFramePosition, frameOffset, trailParams } from "../engine/frames.js";
 import { rayBox, volumeMedianDepth, rayPlaneRect, screenSegment } from "../engine/surface.js";
 import { PointsLayer, resetStarTextures } from "../layers/points.js";
 import { LinesLayer } from "../layers/lines.js";
 import { FlowLayer, flowStyle } from "../layers/flow.js";
+import { MeshesLayer, meshStyle } from "../layers/meshes.js";
 import { ImagesLayer } from "../layers/images.js";
-import { VolumesLayer } from "../layers/volumes.js";
+import { VolumesLayer, VOLUME_DATA_CACHE } from "../layers/volumes.js";
 import { buildEventKde, kdeSampleTime, kdeWindow, kdeId, kdeSampleTimes } from "../layers/kde.js";
+
+// The cache entry of an event-KDE volume's blend between two samples (see _blendKde).
+const KDE_BLEND_ID = "kde:blend";
 import { LabelsOverlay } from "../layers/labels.js";
 import { Timeline, presentDayFade } from "./timeline.js";
-import { initialViewerState, clampVolumeState, volumeColormap, volumeColorField } from "./state.js";
+import { initialViewerState, clampVolumeState, volumeColormap, volumeColorField, defaultVolumeState } from "./state.js";
 
 const SKY_FOV = 60;
 
@@ -83,6 +87,7 @@ export class Viewer extends Emitter {
     const frames = this.timeline.count;
     this.images = this.renderer.add(new ImagesLayer(gl));
     this.volumes = this.renderer.add(new VolumesLayer(gl, { caps: this.renderer.caps }));
+    this.meshes = this.renderer.add(new MeshesLayer(gl, { cmaps: this.volumes.cmaps }));
     this.lines = this.renderer.add(new LinesLayer(gl, { frames }));
     this.flows = this.renderer.add(new FlowLayer(gl, { cmaps: this.volumes.cmaps }));
     this.points = this.renderer.add(new PointsLayer(gl, { frames }));
@@ -129,6 +134,17 @@ export class Viewer extends Emitter {
       if (trace.flow) {
         const F = trace.flow;
         this.flows.addTrace(trace, { position: await store.get(F.position.blob), attr: await store.get(F.attr.blob) });
+      }
+      if (trace.mesh) {
+        const M = trace.mesh;
+        const md = {
+          position: await store.get(M.position.blob),
+          normal: await store.get(M.normal.blob),
+          attr: await store.get(M.attr.blob),
+          indices: await store.get(M.indices.blob),
+        };
+        if (M.center?.blob) md.center = await store.get(M.center.blob);
+        this.meshes.addTrace(trace, md);
       }
       if (trace.labels && labels) {
         const L = trace.labels;
@@ -252,18 +268,115 @@ export class Viewer extends Emitter {
     return data;
   }
 
+  /**
+   * A built sample, kept on the CPU for the blends of a run through time
+   * (see _blendKde and warmKde): the latest `_kdeKeep` stay.
+   */
+  _kdeSample(key, time, win) {
+    const id = `${key}|${kdeId(time, win)}`;
+    const kept = (this._kdeSamples ||= new Map());
+    const data = kept.get(id) || this._buildKde(key, time, win);
+    kept.delete(id);
+    kept.set(id, data);
+    while (kept.size > Math.max(4, this._kdeKeep || 0)) kept.delete(kept.keys().next().value);
+    return data;
+  }
+
   /** Swap an event-KDE volume to `time`'s sample, building it if needed; its cache id. */
   _ensureKde(spec, time, vs) {
     const k = this._kde?.get(spec.key);
     if (!k) return "";
     const proc = spec.procedural;
     const t = kdeSampleTime(proc, time), win = kdeWindow(proc, vs);
+    // While a view's move changes the time (kdeBlend, set by the story), the
+    // density runs smoothly between its samples instead of jumping to each.
+    const step = Number(proc.sampleMyr) || 0;
+    if (this.kdeBlend && step > 0 && !this._kdeBlendFailed && !isMobile() && (time - t) / step >= 0.002) {
+      try {
+        return this._blendKde(spec, time, t, step, win);
+      } catch (err) {
+        this._kdeBlendFailed = true;
+        console.warn("Oviz: density blend failed", err);
+      }
+    }
     const id = kdeId(t, win);
     if (!this.volumes.useData(spec.key, id)) {
-      this.volumes.useData(spec.key, id, this._buildKde(spec.key, t, win));
+      this.volumes.useData(spec.key, id, this._kdeSamples?.get(`${spec.key}|${id}`) || this._buildKde(spec.key, t, win));
       this._prefetchKde();
     }
     return id;
+  }
+
+  /**
+   * Show the blend of the two samples either side of `time` (`before` and
+   * one `step` later). The blend has one entry in the volume's cache of
+   * samples, so that cache never outgrows its limit (it would then rebuild
+   * what it dropped, stalling frames). At rest the exact sample is drawn.
+   */
+  _blendKde(spec, time, before, step, win) {
+    const layer = this.volumes;
+    const vol = layer.volumes.get(spec.key);
+    if (!vol) throw new Error("no volume");
+    const moment = `${time.toFixed(4)}:${win.toFixed(3)}`;
+    if (vol.kdeBlendMoment !== moment || vol.dataId !== KDE_BLEND_ID) {
+      const a = this._kdeSample(spec.key, before, win);
+      const b = this._kdeSample(spec.key, before + step, win);
+      const part = (time - before) / step;
+      let out = this._kdeScratch;
+      if (!out || out.length !== a.length) out = this._kdeScratch = new Float32Array(a.length);
+      for (let i = 0; i < a.length; i++) out[i] = a[i] + (b[i] - a[i]) * part;
+      const old = vol.cache.get(KDE_BLEND_ID);
+      if (old) {
+        vol.cache.delete(KDE_BLEND_ID);
+        // While the old blend is drawn, the layer frees it as it swaps the
+        // new one in (a volume with no data id owns its texture).
+        if (vol.dataId === KDE_BLEND_ID) vol.dataId = "";
+        else layer._freeGpu(old);
+      }
+      layer.useData(spec.key, KDE_BLEND_ID, out);
+      vol.kdeBlendMoment = moment;
+    }
+    return `${KDE_BLEND_ID}:${moment}`;
+  }
+
+  /**
+   * Build, while the page is idle and the view is still, the samples that
+   * coming runs through time will blend: `runs` is a list of
+   * {key, from, to} (an event-KDE volume's key and the run's ends in Myr).
+   * The run itself then only blends. Phones skip it (memory).
+   */
+  warmKde(runs) {
+    this._kdeRuns = Array.isArray(runs) ? runs : [];
+    if (!this._kdeRuns.length || !this._kde?.size || isMobile() || this._kdeBlendFailed) return;
+    const idle = window.requestIdleCallback ? (fn) => window.requestIdleCallback(fn, { timeout: 3000 }) : (fn) => setTimeout(fn, 300);
+    const samplesOf = (run) => {
+      const step = Number(this._kde.get(run.key)?.spec.procedural.sampleMyr) || 0;
+      return step > 0 ? { step, count: Math.round((run.to - run.from) / step) } : null;
+    };
+    // Every sample of the longest run, and a few more.
+    this._kdeKeep = Math.max(4, ...this._kdeRuns.map((run) => (samplesOf(run)?.count ?? 0) + 4));
+    if (this._kdeWarming) return;
+    const warm = () => {
+      this._kdeWarming = false;
+      // Each sample takes tens of milliseconds: not while the view moves.
+      if (this.kdeBlend || this.state.global.autoOrbit || this.timeline.playing) return;
+      for (const run of this._kdeRuns) {
+        const k = this._kde.get(run.key);
+        const grid = samplesOf(run);
+        if (!k || !grid || !this.volumes?.volumes.has(run.key)) continue;
+        const win = kdeWindow(k.spec.procedural, this.state.volumes[k.spec.stateKey]);
+        for (let i = 0; i <= grid.count; i++) {
+          const time = run.from + i * grid.step;
+          if (this._kdeSamples?.has(`${run.key}|${kdeId(time, win)}`)) continue;
+          this._kdeSample(run.key, time, win);
+          this._kdeWarming = true;
+          idle(warm);
+          return;
+        }
+      }
+    };
+    this._kdeWarming = true;
+    idle(warm);
   }
 
   /**
@@ -272,14 +385,20 @@ export class Viewer extends Emitter {
    * textures. Phones skip it (memory), as the classic runtime did.
    */
   _prefetchKde() {
-    if (this._kdePrefetching || isMobile() || !this._kde?.size) return;
+    // (Not while a story is presented: it stutters an orbiting view, and the
+    // story builds what its runs through time need. See warmKde.)
+    if (this._kdePrefetching || this.kdeHoldPrefetch || isMobile() || !this._kde?.size) return;
     this._kdePrefetching = true;
     const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 200));
     const step = () => {
       this._kdePrefetching = false;
       for (const { spec } of this._kde.values()) {
         const vs = this.state.volumes[spec.stateKey];
+        if (this.kdeHoldPrefetch) return;
         if (!vs?.visible || !this.volumes.volumes.has(spec.key)) continue;
+        // A timeline with more samples than the layer keeps would have it
+        // rebuild what it dropped without end: enough is enough.
+        if (this.volumes.volumes.get(spec.key).cache.size >= VOLUME_DATA_CACHE - 4) continue;
         const proc = spec.procedural, win = kdeWindow(proc, vs);
         const now = this.timeline.time;
         const todo = kdeSampleTimes(proc, this.timeline.times)
@@ -358,8 +477,27 @@ export class Viewer extends Emitter {
       this._onCameraChange(true);
     }
     for (const fn of this._animators || []) fn(now);
+    // The co-rotating view turns with time (after time and the animators moved).
+    this.renderer.camera.frameAngle = this.frameAngleAt();
     this._resolveParams();
     this._stepFlow(now);
+  }
+
+  /**
+   * How far the co-rotating view is turned at `frame` (radians): the
+   * Galaxy's rotation since today, times how much the view follows it
+   * (`global.coRotate`, 0 … 1). Sky view never turns (it stays registered).
+   */
+  frameAngleAt(frame = this.timeline.frame) {
+    const rate = Number(this.world?.coRotationRate) || 0;
+    const w = Number(this.state.global.coRotate) || 0;
+    if (!rate || !w || this.state.view.mode === "sky") return 0;
+    return w * rate * this.timeline.frameToTime(frame);
+  }
+
+  /** A scene point in the view's (possibly co-rotating) frame, where poses live. */
+  toViewFrame(point, frame = this.timeline.frame) {
+    return point ? turnPoint(point, this.frameAngleAt(frame)) : point;
   }
 
   // -------------------------------------------------------------- flow lines
@@ -425,7 +563,8 @@ export class Viewer extends Emitter {
     const time = this.timeline.time;
     const styles = new Map();
     const skyMode = st.view.mode === "sky";
-    const memberMode = skyMode && this.skyMembersActive?.();
+    // (A flight into Sky already trades the markers for their stars.)
+    const memberMode = (skyMode || this.skyApproach) && this.skyMembersActive?.();
     for (const trace of this.traces) {
       const ts = st.traces[trace.key] || {};
       // A legend-less trace keyed like a volume group (its outlines and
@@ -433,7 +572,9 @@ export class Viewer extends Emitter {
       const companion = !trace.showInLegend ? st.volumes[trace.key] : null;
       const isReference = !trace.showInLegend && !companion;
       let visible = companion ? companion.visible === true && !skyMode : ts.visible !== false;
-      if (isReference) visible = visible && g.grid !== false && !skyMode;
+      // The grid (the reference traces: Galactic rings, quadrants, longitudes)
+      // follows G alone, as in classic Oviz: a view's per-trace settings never hide it.
+      if (isReference) visible = g.grid !== false && !skyMode;
       // Sky view looks out from the Sun: it is not drawn there, nor is the
       // 3D-only context a figure marks (a shell around the Sun, say).
       if (skyMode && (trace.key === this.world.sunTrace || trace.skyHidden)) visible = false;
@@ -465,6 +606,7 @@ export class Viewer extends Emitter {
         // Samples of a surface or model are not picked (no hover, no click).
         pickable: trace.pickable !== false,
         flow: trace.flow ? flowStyle(trace, ts) : null,
+        mesh: trace.mesh ? meshStyle(trace, ts) : null,
       });
     }
     for (const [k, s] of this.extraStyles) styles.set(k, s);
@@ -481,11 +623,14 @@ export class Viewer extends Emitter {
       fadeByOpacity: g.fadeByOpacity,
       // Markers of clusters with member stars crossfade to the stars in Sky.
       memberFade: memberMode ? this.memberReveal ?? 0 : 0,
+      // How far an isolating annotation has taken hold (what it leaves out fades with it).
+      isolate: this.isolateFade ?? 1,
       trails: this._trailParams(g.trails),
     };
     this.points.params = pointParams;
     this.lines.params = { styles, frame, lineOpacity: 1 };
     this.flows.params = { styles, focusFallback: Math.max((this.world.maxSpan || 1000) * 0.5, 100) };
+    this.meshes.params = { styles, frame, time };
     this.labels.params = { styles, frame, labelSignature: this._labelSignature(), labelsVisible: g.labels !== false };
     // Images fade with the scale bar (zoom), like the legacy figure.
     const scaleBarPc = this.scaleBarPc();
@@ -570,7 +715,13 @@ export class Viewer extends Emitter {
         let high = span > 0 ? clamp((vsClamped.vmax - dmin) / span, 0, 1) : 1;
         if (!(high > low)) high = Math.min(1, low + 1e-6);
         const allTimes = vs.showAllTimes && spec.supportsShowAllTimes && spec.timeMyr == null;
-        const angle = allTimes && spec.coRotate ? (spec.coRotationRate || 0) * (time - (spec.referenceTimeMyr || 0)) : 0;
+        // An event map may be carried round with the Galaxy after today
+        // (procedural.futureTurnRadPerMyr, clockwise seen from the north):
+        // the figure's axes do not turn, so events yet to come, stored where
+        // they are today, would otherwise smear into streaks.
+        const turn = spec.procedural && time > 0 ? Number(spec.procedural.futureTurnRadPerMyr) || 0 : 0;
+        const angle = turn > 0 ? -turn * time
+          : allTimes && spec.coRotate ? (spec.coRotationRate || 0) * (time - (spec.referenceTimeMyr || 0)) : 0;
         const dataId = spec.procedural ? this._ensureKde(spec, time, vs) : "";
         // A colour field (a KT map's velocity) colours it unless density is chosen.
         const field = volumeColorField(spec, vsClamped);
@@ -682,6 +833,21 @@ export class Viewer extends Emitter {
     return { ...this.renderer.camera.padding };
   }
 
+  /**
+   * A view's stage: fractions of the uncovered view along each edge that
+   * the view's own panels cover (a talk's plots). The scene centres in the
+   * rest; the controls and text stay put. Null centres it in the whole view.
+   */
+  setStage(stage) {
+    this.renderer.camera.setStage(normalizeStage(stage));
+    this.renderer.invalidate();
+    this.emit("stage", this.stage);
+  }
+
+  get stage() {
+    return stageState(this.renderer.camera.stage);
+  }
+
   /** Fly home: the opening view, anchored the way the figure opens. */
   resetView() {
     // Resetting is the reader taking the camera (it stops auto-orbit).
@@ -748,9 +914,9 @@ export class Viewer extends Emitter {
     const a = normalizeAnchor(anchor);
     if (!a) return null;
     if (a.kind === "lsr") return this.hasLsr ? LSR_POINT.slice() : null;
-    if (a.kind === "sun") return this.world.sunTrace ? this.objectPosition(this.world.sunTrace, 0, frame) : null;
-    if (a.kind === "object") return this.objectPosition(a.trace, a.index, frame);
-    if (a.kind === "layer") return this.layerMedian(a.trace, frame);
+    if (a.kind === "sun") return this.world.sunTrace ? this.toViewFrame(this.objectPosition(this.world.sunTrace, 0, frame), frame) : null;
+    if (a.kind === "object") return this.toViewFrame(this.objectPosition(a.trace, a.index, frame), frame);
+    if (a.kind === "layer") return this.toViewFrame(this.layerMedian(a.trace, frame), frame);
     return null;
   }
 
@@ -912,7 +1078,7 @@ export class Viewer extends Emitter {
   recenter(point, { duration = 550 } = {}) {
     if (!point || this.state.view.mode === "sky") return Promise.resolve({ done: false });
     const p = clonePose(this.pose);
-    p.target = point.slice();
+    p.target = this.toViewFrame(point.slice());
     return this.animateTo(p, { duration });
   }
 
@@ -954,7 +1120,7 @@ export class Viewer extends Emitter {
       return this.animateTo(p, { duration: 900 });
     }
     const p = clonePose(this.pose);
-    p.target = pos;
+    p.target = this.toViewFrame(pos);
     p.distance = distance ?? clamp(Math.min(p.distance, 900), 60, 4000);
     return this.animateTo(p, { duration: 1200 });
   }
@@ -1031,7 +1197,9 @@ export class Viewer extends Emitter {
   }
 
   setVolumeState(key, patch) {
-    const cur = this.state.volumes[key];
+    // A volume the applied view never knew (a figure rebuilt with more data) starts from its defaults, hidden.
+    const spec = this.volumeSpecs.find((s) => s.stateKey === key);
+    const cur = this.state.volumes[key] || (spec ? (this.state.volumes[key] = { ...defaultVolumeState(spec), visible: false }) : null);
     if (!cur) return;
     Object.assign(cur, patch);
     this.volumes.invalidate();

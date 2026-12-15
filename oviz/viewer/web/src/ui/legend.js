@@ -9,7 +9,7 @@
 import { h, icon } from "./dom.js";
 import { lutGradient } from "../core/color.js";
 import { volumeColormap } from "../app/state.js";
-import { flowRamp } from "./layers.js";
+import { flowRamp, meshRamp } from "./layers.js";
 
 const MAX_ITEMS = 8;
 const MAX_NOTES = 5;
@@ -53,7 +53,8 @@ export class CompactLegend {
     const volumes = all.filter((it) => it.kind === "volume").slice(0, MAX_ITEMS - 1);
     let traces = all.filter((it) => it.kind === "trace");
     // Annotations follow the data, a few at most (the layers panel lists them all).
-    const notes = all.filter((it) => it.kind === "annotation");
+    // (A group may ask to stay off the key: a selection box, a label that names itself.)
+    const notes = all.filter((it) => it.kind === "annotation" && it.inKey !== false);
     const room = Math.max(1, MAX_ITEMS - volumes.length);
     const extra = Math.max(0, traces.length - room) + Math.max(0, notes.length - MAX_NOTES);
     if (traces.length > room) {
@@ -63,7 +64,14 @@ export class CompactLegend {
       const keep = new Set([...traces.filter(visible), ...traces.filter((it) => !visible(it))].slice(0, room));
       traces = traces.filter((it) => keep.has(it));
     }
-    return { shown: [...traces, ...volumes, ...notes.slice(0, MAX_NOTES)], extra };
+    const shown = [...traces, ...volumes, ...notes.slice(0, MAX_NOTES)];
+    // A figure may give the order of its key (manifest.legendOrder, layer keys); the rest follow.
+    const order = this.viewer.manifest.legendOrder;
+    if (Array.isArray(order) && order.length) {
+      const at = new Map(order.map((key, i) => [key, i]));
+      shown.sort((a, b) => (at.get(a.key) ?? Infinity) - (at.get(b.key) ?? Infinity));
+    }
+    return { shown, extra };
   }
 
   render() {
@@ -141,7 +149,7 @@ export class CompactLegend {
       const st = v.state.traces[r.it.key] || {};
       const cb = t?.colorBy;
       const mode = st.colorMode || cb?.defaultMode || "fixed";
-      const lut = flowRamp(t, st, this.ui.luts) || (mode === "by_value" && cb ? this.ui.luts.get(st.colormap || cb.colormap) : null);
+      const lut = flowRamp(t, st, this.ui.luts) || meshRamp(t, st, this.ui.luts) || (mode === "by_value" && cb ? this.ui.luts.get(st.colormap || cb.colormap) : null);
       if (lut) {
         r.dot.style.background = lutGradient(lut, "to right", 5);
         r.dot.dataset.ramp = "true";

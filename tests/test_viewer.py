@@ -446,7 +446,12 @@ class HtmlTests(unittest.TestCase):
         blob_ids = re.findall(r'data-oviz-blob="([^"]+)"', head)
         self.assertEqual(sorted(blob_ids), sorted(b["id"] for b in manifest["blobs"]))
         self.assertNotIn("three.min.js", html)
-        self.assertNotIn("cdn.jsdelivr", html)  # no runtime CDN dependency for 3D
+        # No runtime CDN dependency for 3D: nothing loads from a CDN at start,
+        # and the only CDN package named is the Sky view's Aladin Lite
+        # fallback, fetched lazily when the CDS's own copy does not load.
+        self.assertNotRegex(html, r"<script[^>]*\ssrc=")
+        self.assertEqual(set(re.findall(r"https://(?:cdn\.jsdelivr\.net|unpkg\.com)/(?:npm/)?([a-z@][^/\"'`]*)", html)),
+                         {"aladin-lite@${ALADIN_NPM_VERSION}"})
 
     def test_browser_export_skeleton_matches_python_template(self):
         template = build.template_html()
@@ -512,6 +517,19 @@ class RuntimeBuildTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[:2000])
         finally:
             Path(fh.name).unlink(missing_ok=True)
+
+    def test_sky_runtime_reaches_imagery_without_the_cds(self):
+        # The CDS outage of 9 Nov 2026: Aladin Lite falls back from the CDS
+        # build to a pinned, hash-checked npm module; surveys have mirrors
+        # (tests/viewer_js/mirrors.test.mjs); IRSA is loaded directly.
+        js = build.bundle_js()
+        cds = js.index("https://aladin.cds.unistra.fr/AladinLite/api/v3/latest/aladin.js")
+        self.assertLess(cds, js.index("https://cdn.jsdelivr.net/npm/aladin-lite@${ALADIN_NPM_VERSION}/dist/aladin.js"))
+        self.assertIn('const ALADIN_NPM_VERSION = "3.8.2";', js)
+        self.assertRegex(js, r'const ALADIN_NPM_SRI = "sha384-[A-Za-z0-9+/]{64}";')
+        self.assertIn('fetch(url, { integrity, mode: "cors", credentials: "omit" })', js)
+        self.assertNotIn("JSONProxy", js)
+        self.assertIn('const ESA = "https://cdn.skies.esac.esa.int";', js)
 
     def test_bundler_rejects_unsupported_module_forms(self):
         with self.assertRaises(build.ViewerBuildError):

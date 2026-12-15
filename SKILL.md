@@ -207,10 +207,13 @@ Saved views ("States") capture the whole viewer: camera, time, layers,
 styles, volumes, selection and Sky layers.
 - **By hand:** open the figure, press **N** to save views and **Y** to open
   the story. **P** presents. **⌘S** saves a copy of the figure with its
-  views, editable or present-only.
+  views, editable or present-only. **Shift+N** gives the view you are on
+  the camera, time and layers you see; **Esc** leaves it.
 - **From a script:** run the browser API on an open figure.
   - `Oviz.viewer.states.add()`, `.goTo(target)` and `.present()`. `goTo`
     takes a 1-based index, a view's id or name, or `"original"`.
+    `.current()` is the view you are on (0 for none), `.leave()` leaves it
+    and `.updateCurrent()` updates it.
   - `Oviz.viewer.getState()` and `applyState(s)`.
   - `Oviz.viewer.states.exportHtml({download: false})` returns the HTML of a
     figure that includes the views.
@@ -226,7 +229,126 @@ args: [padding, {duration}]})`, and drive saved views with `goTo` and
 `original`. The figure posts `oviz:ready` and `oviz:state`.
 `tests/website_figure.py` builds the website's background this way.
 
-## 7. Large builds: science once, viewer many times
+## 7. Talks from saved views and text
+
+A talk can live entirely in the figure's own interface: a list of saved
+views, each with its words.
+
+- **Shift+T** turns on text mode. The bar adds a title, text or a caption,
+  fades the scene behind the view's words (◐, 0–90%), and a double-click on
+  the view adds text there. Drag a box to move it (it snaps to the centre
+  lines, the margins and other boxes; Alt drags freely), and pull its sides
+  to change its width. Double-click a box to type. The small bar by the
+  selected box sets the style, size, bold, italics, colour, font, lists and
+  a glass panel. Its align row places the words in the box and lines boxes
+  up with the view, or with each other when several are selected
+  (Shift-click, ⌘A), and spaces three or more evenly. It also pins the box
+  to a place in 3D (on a cluster it rides along) or back to the screen, the
+  default.
+- Words and drawings belong to the view you are on, and edits stay with it.
+  **N** makes a new view after it from the 3D view you see. The new view
+  starts without the words, plots and drawings of the one you were on; boxes
+  marked **Keep on new views** come along and stay put between views.
+  Changing a kept box changes it on the views after it that still show it.
+  Off any view, N keeps what is on screen. **Esc** leaves a view: its words
+  go, and the view keeps them. **P** presents the views. Boxes that keep
+  their id glide to their new place and words; the rest fade.
+- Text is sized on a 1920 × 1080 page scaled to the window, and each box is
+  measured from its nearest corner or edge, so the layout holds on a laptop,
+  a projector and a phone.
+- `tests/oct16_sne_figure.py` builds a starting figure for the supernova
+  talks: the October 16 figure plus the ccSN density, retraced in its
+  spiral potential.
+- **Plot widgets** put plots that are not 3D space beside the scene
+  (`manifest.plots`, written by `oviz.slides.PlotWidgets`): `series`, `cmd`,
+  `imf`, `minimap` and `image`. Each is a quiet floating panel in the
+  Widgets menu (no title bar; its ⚙ and ✕ show on hover, pictures float
+  without a panel) with a ⚙ menu (band, shading, colour, how dragging
+  works, …), and
+  each talks to the scene: the time cursor scrubs time, CMD and IMF stars
+  find their 3D stars, a photo finds its cluster. `link` says what
+  selecting a time range (⇧ drag) does: `{"range": "age-filter"}` dims the
+  clusters not born then; `{"range": "kde-window", "volume": key}` shows
+  that volume's events in exactly the range. Views save which plots are
+  open, where (fractions of the window) and their settings.
+- A view's **stage** (`ext.stage`, e.g. `{"left": 0.6}`) is the part of the
+  window its plots cover: the scene centres in the rest and glides with the
+  camera, while text and controls keep their places.
+- Build a talk in Python with `Story`, `text_box`, `pinned_text` and
+  `widget_at`, and put `story.to_json()` in the bundle's `states`:
+
+```python
+from oviz.slides import PlotWidgets, Story, pinned_text, text_box, widget_at
+
+plots = PlotWidgets()
+plots.data["sfr"] = {"t": t_myr, "median": sfr, "lo": lo, "hi": hi}
+sfr = plots.add("sfr", "series", title="Star formation history", data="sfr",
+                link={"range": "age-filter"}, options={"xRange": [0, -100]})
+story = Story(transition=1.6)
+story.view("Star formation bursts",
+           scene={"only": ["Clusters (< 60 Myr)", "Sun"], "time": 0,
+                  "camera": {"target": [0, 0, 0], "distance": 2600, "yaw": 90, "pitch": -62}},
+           text=[text_box("Star formation bursts", 300, 20, 1300, 90, size=40)],
+           widgets={sfr: widget_at(0.015, 0.11, 0.6, 0.85)}, stage={"left": 0.62})
+plots.attach(bundle)
+bundle.manifest["states"] = story.to_json()
+```
+
+- When a story's views carry text, presenting tucks the bottom card away
+  until the pointer moves. `tests/ii8_talk_story.py` builds a 55-view talk
+  this way.
+
+## 8. Slide decks: a talk inside the figure
+
+A `Deck` (`oviz/slides.py`) turns a figure into a presentation. Each slide is
+a 3D scene plus text, images, shapes and plots on a 1920 × 1080 page that
+scales to the window; the 3D view stays live between slides.
+
+```python
+from oviz import OvizFigure
+from oviz.slides import Deck
+
+deck = Deck(title="My talk", theme={"font": "mono"})
+deck.data["sfr"] = {"t": t_myr, "median": sfr, "lo": lo, "hi": hi}
+s = deck.slide(scene={"time": -20, "only": ["Clusters", "Sun"],
+                      "camera": {"target": [0, 0, 0], "distance": 3500, "yaw": 90, "pitch": -75},
+                      "global": {"coRotate": 1}},
+               padding={"left": 1150})
+s.text("Twenty million years ago", 80, 60, 1000, 110, size=56, weight=700)
+s.plot("series", 40, 180, 1080, 820, data="sfr", options={"xRange": [0, -100]})
+OvizFigure(bundle=bundle, deck=deck).write_html("talk.html")
+```
+
+- **Scenes** patch the opening view: `camera` (eye/target, or target,
+  distance, yaw and pitch in degrees; negative pitch looks down), `time`
+  (Myr), `only` / `show` / `hide` (layer keys or names), per-layer
+  `traces` / `volumes` / `images` state, `global` (e.g. `autoOrbit`,
+  `coRotate`), `anchor`. A full State (`Oviz.viewer.getState()`) works too.
+- **Elements** keep their place when their `id` repeats on the next slide
+  (they glide); others fade. `build=n` reveals an element on click n.
+- **Plots** are linked to the scene: `series` (a time cursor; dragging
+  scrubs time), `cmd` and `imf` (stars that die or explode as time moves;
+  hovering highlights them in 3D) and `minimap` (where the co-rotating
+  frame sits in the Galaxy).
+- `padding` (page units) centres the 3D view in the part the slide's panels
+  leave free; `background` draws an image behind the 3D view.
+- `global.coRotate` (0…1) turns the view with the Galaxy, so a co-rotating
+  frame's structure stays put while time runs (scenes give the rate as
+  `volumes.co_rotation_rate_rad_per_myr`).
+- In the browser: arrows, Space or a clicker move through the slides; **G**
+  shows them all, **N** the notes, **E** edits in place (drag, resize,
+  double-click to type, add text, images, shapes and plots, "Use this view",
+  reorder in the list); **⌘S** saves the figure with the deck. **Esc** or
+  **P** leaves the slides; **P** brings them back.
+- **H** opens the presenter view, a second window for the laptop screen. It
+  shows the notes (large; Edit or a double-click changes them), the next
+  slide, the slide and build counter, a timer, and previous / next. Keys,
+  clicks and a clicker in either window move both. Open it before putting
+  the figure fullscreen on the projector.
+- `oviz/keynote.py` reads a Keynote file's words, images and masks
+  read-only; `tests/ii8_talk.py` rebuilds a 55-slide talk with it.
+
+## 9. Large builds: science once, viewer many times
 
 When data processing dominates (catalogue joins, orbit integration, volume
 resampling), run it once and keep the result as a classic-format source
@@ -256,7 +378,7 @@ set it to `"legendonly"` in every `group_visibility` entry so it starts
 hidden. The figure embeds the spec's `provenance` verbatim, so record input
 files by name and hash, not by local path.
 
-## 8. Verify before you share
+## 10. Verify before you share
 
 1. If you changed Oviz itself, run its tests: `pytest -q tests` and
    `node --test tests/viewer_js/*.test.mjs`.

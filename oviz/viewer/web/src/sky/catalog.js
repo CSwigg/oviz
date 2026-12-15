@@ -42,6 +42,18 @@ for (const [alias, id] of [["P/GLIMPSE360", "IPAC/P/GLIMPSE360"], ["GLIMPSE360",
   BY_ID.set(normSurveyId(alias), BY_ID.get(normSurveyId(id)));
 }
 
+/**
+ * Add a survey to the curated list at run time (one the figure brings, as
+ * SPHEREx: see spherex.js). It joins the picker and the wavelength slider.
+ */
+export function addCuratedSurvey(entry) {
+  const k = normSurveyId(entry.id);
+  if (BY_ID.has(k)) return;
+  SKY_SURVEYS.push(entry);
+  SKY_SURVEYS.sort((x, y) => x.lambda - y.lambda);
+  BY_ID.set(k, entry);
+}
+
 /** The curated entry for a survey id, or null. */
 export function curatedSurvey(id) {
   return BY_ID.get(normSurveyId(id)) || null;
@@ -54,19 +66,48 @@ export function thumbKey(id) {
 }
 
 /**
+ * A plain stand-in for a whole-sky thumbnail: the outline of a Mollweide
+ * map, for surveys with no shipped thumbnail when hips2fits cannot draw one.
+ */
+const PLACEHOLDER_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 224 112">'
+  + '<ellipse cx="112" cy="56" rx="108" ry="52" fill="rgba(128,138,160,0.14)" stroke="rgba(160,170,190,0.45)" stroke-width="2"/>'
+  + '<path d="M4 56H220M112 4V108" stroke="rgba(160,170,190,0.22)" stroke-width="1.5" fill="none"/></svg>';
+export const SKY_THUMB_PLACEHOLDER = "data:image/svg+xml," + encodeURIComponent(PLACEHOLDER_SVG);
+
+// hips2fits is a CDS service: after one failure the session stops asking it.
+let hips2fitsWorks = true;
+
+/**
  * A thumbnail of the whole sky in Galactic coordinates (Mollweide, centred
  * on the Galactic centre): the one shipped with the figure, else rendered
- * by the CDS hips2fits service.
+ * by the CDS hips2fits service while it answers, else a plain outline.
  */
 export function thumbnailUrl(id, thumbs) {
   const own = thumbs && thumbs[thumbKey(id)];
   if (own) return own;
+  if (!hips2fitsWorks) return SKY_THUMB_PLACEHOLDER;
   const q = new URLSearchParams({
     hips: String(id), width: "224", height: "112", projection: "MOL", fov: "360",
     // PNG keeps "no data" transparent (a JPEG would paint it white).
     coordsys: "galactic", ra: "266.40499", dec: "-28.93617", format: "png",
   });
   return `https://alasky.cds.unistra.fr/hips-image-services/hips2fits?${q}`;
+}
+
+/**
+ * An <img> showing a thumbnail failed: show the outline instead, and if it
+ * was hips2fits, use the outline for the rest of the session.
+ */
+export function onThumbError(img) {
+  const src = String(img?.getAttribute?.("src") || img?.src || "");
+  if (src.includes("/hips2fits?")) hips2fitsWorks = false;
+  if (img && src !== SKY_THUMB_PLACEHOLDER) img.src = SKY_THUMB_PLACEHOLDER;
+}
+
+/** Whether thumbnails are still asked of hips2fits (tests reset it). */
+export function hips2fitsAvailable(value) {
+  if (typeof value === "boolean") hips2fitsWorks = value;
+  return hips2fitsWorks;
 }
 
 /** "600 nm", "1.65 µm", "21 cm" (classic Oviz formatting). */

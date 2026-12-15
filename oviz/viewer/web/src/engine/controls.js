@@ -10,6 +10,9 @@
 import { DEG, clamp } from "../core/math.js";
 import { forwardFromAngles, PITCH_LIMIT } from "./camera.js";
 
+// Narrowest field of view, in degrees (Controls.minFov).
+const MIN_FOV = 0.005;
+
 export class Controls {
   constructor(element, renderer, { onChange, onInteractStart, onInteractEnd, anchored } = {}) {
     this.el = element;
@@ -24,7 +27,9 @@ export class Controls {
     this.enabled = true;
     this.minDistance = 1;
     this.maxDistance = 2e5;
-    this.minFov = 0.2;
+    // Narrowest field of view (degrees). 0.005° is 18″ tall: about one screen
+    // pixel per JWST NIRCam pixel, and as far as float32 star positions hold.
+    this.minFov = MIN_FOV;
     this.maxFov = 130;
     this.rotateSpeed = 1;
     this.damping = 0.14;
@@ -301,7 +306,7 @@ export class Controls {
  * Sky: W/A/S/D turn the gaze (slower when zoomed in), Q/E widen / narrow the
  * field of view. Shift is 4× faster (3× for turning in Sky view).
  */
-export function keyMotion(pose, keys, { dt: dt0, fast = false, sky = false, maxSpan = 1, minDistance = 1, maxDistance = 2e5, minFov = 0.2, maxFov = 130, speed = 1 } = {}) {
+export function keyMotion(pose, keys, { dt: dt0, fast = false, sky = false, maxSpan = 1, minDistance = 1, maxDistance = 2e5, minFov = MIN_FOV, maxFov = 130, speed = 1 } = {}) {
   // The classic scroll-speed setting scales the keys too.
   const dt = dt0 * (Number.isFinite(speed) && speed > 0 ? speed : 1);
   if (sky) {

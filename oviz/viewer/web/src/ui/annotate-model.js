@@ -2,7 +2,8 @@
 // rules, kept free of the DOM and GL so Node can test them.
 //
 // A document is { groups, items }. Every item belongs to one group, and the
-// groups are what the key lists (one switch each). Positions are points:
+// groups are what the key lists (one switch each; a group with `inKey: false`
+// stays off the key and is listed in the layers panel only). Positions are points:
 // { pos: [x, y, z] } fixed in the scene's frame, or { trace, index, offset }
 // riding on an object, so they follow its orbit through time.
 //
@@ -82,6 +83,7 @@ export function normalizeAnnotations(raw) {
     if (!g || typeof g !== "object") continue;
     const group = { id: fresh(g.id, "g"), name: String(g.name ?? ""), auto: g.auto !== false, visible: g.visible !== false };
     if (typeof g.nameFrom === "string") group.nameFrom = g.nameFrom;
+    if (g.inKey === false) group.inKey = false;
     doc.groups.push(group);
   }
   const groupIds = new Set(doc.groups.map((g) => g.id));

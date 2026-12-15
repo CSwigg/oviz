@@ -6,8 +6,10 @@
 
 import { h, icon, iconButton, clear } from "../ui/dom.js";
 import { toggle } from "../ui/controls.js";
-import { SKY_SURVEYS, surveyInfo, thumbnailUrl, formatWavelength, normSurveyId, loadRegistry, searchRegistry } from "./catalog.js";
+import { SKY_SURVEYS, surveyInfo, thumbnailUrl, onThumbError, formatWavelength, normSurveyId, loadRegistry, searchRegistry } from "./catalog.js";
 import { layersInView, wavelengthStops, wavelengthPosition } from "./stack.js";
+import { serverName } from "./mirrors.js";
+import { isSpherex, balanceOf, balanceSlider } from "./spherex.js";
 
 export class SkyPicker {
   constructor(plugin) {
@@ -36,6 +38,9 @@ export class SkyPicker {
     const body = h("div", { class: "ov-skypick" });
     this.body = body;
     this.render();
+    // Settle where each tile's survey comes from, so choosing one is
+    // immediate and a stand-in is named before it is chosen.
+    this.plugin.prefetchSurveys?.(this.tiles().map((t) => t.id));
     const pop = this.ui.menu(anchor || this.plugin.bgBtn, [{ body }], { align: "right", above: true, cls: "ov-pop--sky" });
     if (!pop) return;
     pop.setAttribute("role", "dialog");
@@ -87,7 +92,8 @@ export class SkyPicker {
     this.searchInput.addEventListener("focus", () => this.ensureRegistry());
     this.content = h("div", { class: "ov-skypick-content" });
     body.append(this.content, h("div", { class: "ov-skypick-search" }, icon("search"), this.searchInput));
-    body.append(h("a", { class: "ov-skypick-credit", href: "https://aladin.cds.unistra.fr/AladinLite/", target: "_blank", rel: "noopener noreferrer" }, "Imagery: Aladin Lite · CDS, Strasbourg"));
+    this.credit = h("a", { class: "ov-skypick-credit", href: "https://aladin.cds.unistra.fr/AladinLite/", target: "_blank", rel: "noopener noreferrer" }, CREDIT);
+    body.append(this.credit);
     this.renderContent();
     this.sync();
   }
@@ -99,7 +105,7 @@ export class SkyPicker {
       c.append(this.resultsView());
       return;
     }
-    c.append(this.gridView(), this.wavelengthView(), this.lensRow(), this.inViewList());
+    c.append(this.gridView(), this.wavelengthView(), this.spherexView(), this.lensRow(), this.inViewList());
   }
 
   /** Every survey the picker offers: the figure's, then the curated ones, in wavelength order. */
@@ -131,28 +137,29 @@ export class SkyPicker {
     const grid = h("div", { class: "ov-skypick-grid", role: "group", "aria-label": "Backgrounds" });
     for (const t of this.tiles()) {
       const img = h("img", { alt: "", src: thumbnailUrl(t.id, this.thumbs), loading: "lazy", decoding: "async", draggable: "false" });
-      img.addEventListener("error", () => { img.remove(); }, { once: true });
+      img.addEventListener("error", () => onThumbError(img));
       const sub = [t.band, t.sky ? `${Math.round(t.sky * 100)}% of sky` : ""].filter(Boolean).join(" · ");
-      const main = h("button", {
-        class: "ov-skytile-main", type: "button",
-        "data-tip": `${t.label}${t.band ? ` · ${t.band}` : ""}${Number.isFinite(t.lambda) ? ` · ${formatWavelength(t.lambda)}` : ""}${t.note ? `\n${t.note}` : ""}`,
-        onclick: () => this.plugin.showOnly(t.id, { label: t.label }),
-      },
-      h("span", { class: "ov-skytile-map" }, img),
-      h("span", { class: "ov-skytile-name" }, t.label),
-      h("span", { class: "ov-skytile-band" }, sub || " "),
-      h("span", { class: "ov-skytile-badge", "aria-hidden": "true" }));
-      const add = iconButton("plus", `Blend ${t.label} over the background`, () => this.plugin.blendOnTop(t.id, { label: t.label }), { cls: "ov-skytile-add" });
+      const tip = `${t.label}${t.band ? ` · ${t.band}` : ""}${Number.isFinite(t.lambda) ? ` · ${formatWavelength(t.lambda)}` : ""}${t.note ? `\n${t.note}` : ""}`;
+      const band = h("span", { class: "ov-skytile-band" }, sub || " ");
+      const main = h("button", { class: "ov-skytile-main", type: "button", "data-tip": tip, onclick: () => this.choose(t) },
+        h("span", { class: "ov-skytile-map" }, img),
+        h("span", { class: "ov-skytile-name" }, t.label),
+        band,
+        h("span", { class: "ov-skytile-badge", "aria-hidden": "true" }));
+      const add = iconButton("plus", `Blend ${t.label} over the background`, () => this.choose(t, { blend: true }), { cls: "ov-skytile-add" });
       const tile = h("div", { class: "ov-skytile" }, main, add);
-      this.tileEls.set(normSurveyId(t.id), { tile, main, add, t });
+      this.tileEls.set(normSurveyId(t.id), { tile, main, add, band, sub, tip, t });
       grid.append(tile);
     }
     return grid;
   }
 
   wavelengthView() {
-    const stops = (this.stops = wavelengthStops(this.viewer.state.sky.layers || []));
+    // Surveys with no server answering (CO while the CDS is down) are left off.
+    const stops = (this.stops = wavelengthStops(this.viewer.state.sky.layers || []).filter((s) => !this.plugin.isOffline?.(s.id)));
     const wrap = h("div", { class: "ov-skypick-lambda" });
+    this.lambdaWrap = wrap;
+    this.lambdaInput = null;
     if (stops.length < 2) { wrap.hidden = true; return wrap; }
     this.lambdaRead = h("span", { class: "ov-field-value" });
     this.lambdaInput = h("input", { class: "ov-range ov-lambda-range", type: "range", min: "0", max: String((stops.length - 1) * 100), step: "1", "aria-label": "Wavelength" });
@@ -168,6 +175,17 @@ export class SkyPicker {
       h("div", { class: "ov-lambda-ends" }, h("span", null, stops[0].band || "Short"), h("span", null, stops[stops.length - 1].band || "Long")),
     );
     return wrap;
+  }
+
+  /** SPHEREx's balance (Dust | Dust and gas | Hydrogen), while SPHEREx is in view. */
+  spherexView() {
+    this.balance = balanceSlider({
+      value: balanceOf(this.plugin.spherexLayer?.()),
+      onInput: (b) => this.plugin.setSpherexBalance(b, { quiet: true }),
+      onChange: (b) => this.plugin.setSpherexBalance(b),
+    });
+    this.balance.el.hidden = true;
+    return this.balance.el;
   }
 
   /** The sky lens (classic aperture): another band inside a circle on the sky. */
@@ -195,6 +213,10 @@ export class SkyPicker {
     host.append(h("div", { class: "ov-skypick-label" }, "In view"));
     view.forEach((l, i) => {
       const isBase = i === view.length - 1;
+      const where = this.plugin.whereFrom?.(l.survey || l.key);
+      const role = `${isBase ? "Background" : "Blended over it"}${where?.source === "stand-in" ? ` · as ${where.standIn}` : where?.source === "offline" ? " · offline" : ""}`;
+      const map = h("img", { class: "ov-skyrow-map", alt: "", src: thumbnailUrl(l.survey || l.key, this.thumbs), loading: "lazy" });
+      map.addEventListener("error", () => onThumbError(map));
       const pct = h("span", { class: "ov-skyrow-pct" }, `${Math.round((l.opacity ?? 1) * 100)}%`);
       const range = h("input", { class: "ov-range", type: "range", min: "0", max: "100", step: "1", value: String(Math.round((l.opacity ?? 1) * 100)), "aria-label": `${l.label || l.key} strength` });
       const paint = () => range.style.setProperty("--p", `${range.value}%`);
@@ -207,13 +229,23 @@ export class SkyPicker {
       range.addEventListener("change", () => this.plugin.changed());
       range.addEventListener("keydown", (e) => e.stopPropagation());
       host.append(h("div", { class: "ov-skyrow" },
-        h("img", { class: "ov-skyrow-map", alt: "", src: thumbnailUrl(l.survey || l.key, this.thumbs), loading: "lazy" }),
+        map,
         h("div", { class: "ov-skyrow-text" },
           h("span", { class: "ov-skyrow-name", title: l.survey || l.key }, l.label || l.key),
-          h("span", { class: "ov-skyrow-role" }, isBase ? "Background" : "Blended over it")),
+          h("span", { class: "ov-skyrow-role" }, role)),
         range, pct,
         iconButton("close", `Remove ${l.label || l.key} from view`, () => this.plugin.hideLayer(l.key), { cls: "ov-skyrow-x" })));
     });
+  }
+
+  /** Show a survey alone (or blend it), unless no server for it answers. */
+  choose(t, { blend = false } = {}) {
+    if (this.plugin.isOffline?.(t.id)) {
+      this.plugin.sayOffline(t.id, t.label);
+      return;
+    }
+    if (blend) this.plugin.blendOnTop(t.id, { label: t.label });
+    else this.plugin.showOnly(t.id, { label: t.label });
   }
 
   // ---------------------------------------------------------------- search
@@ -256,12 +288,14 @@ export class SkyPicker {
     for (const r of found) {
       const info = surveyInfo(r.id, r);
       const meta = [info.band, Number.isFinite(r.sky) && r.sky < 0.995 ? `${Math.max(1, Math.round(r.sky * 100))}% of sky` : "all sky", r.id].filter(Boolean).join(" · ");
-      const main = h("button", { class: "ov-skyresult-main", type: "button", title: r.title || r.id, onclick: () => this.plugin.showOnly(r.id, { label: info.label }) },
-        h("img", { class: "ov-skyresult-map", alt: "", src: thumbnailUrl(r.id, this.thumbs), loading: "lazy", decoding: "async" }),
+      const map = h("img", { class: "ov-skyresult-map", alt: "", src: thumbnailUrl(r.id, this.thumbs), loading: "lazy", decoding: "async" });
+      map.addEventListener("error", () => onThumbError(map));
+      const main = h("button", { class: "ov-skyresult-main", type: "button", title: r.title || r.id, onclick: () => this.choose({ id: r.id, label: info.label }) },
+        map,
         h("span", { class: "ov-skyresult-text" },
           h("span", { class: "ov-skyresult-title" }, r.title || r.id),
           h("span", { class: "ov-skyresult-meta" }, meta)));
-      const add = iconButton("plus", `Blend ${info.label} over the background`, () => this.plugin.blendOnTop(r.id, { label: info.label }), { cls: "ov-skyresult-add" });
+      const add = iconButton("plus", `Blend ${info.label} over the background`, () => this.choose({ id: r.id, label: info.label }, { blend: true }), { cls: "ov-skyresult-add" });
       const row = h("div", { class: "ov-skyresult", role: "listitem" }, main, add);
       this.resultEls.set(normSurveyId(r.id), { row, main });
       wrap.append(row);
@@ -275,9 +309,9 @@ export class SkyPicker {
     if (!q) return;
     const top = this.records ? searchRegistry(this.records, q, 1)[0] : null;
     if (top && (!looksLikeHips(q) || normSurveyId(top.id) === normSurveyId(q))) {
-      this.plugin.showOnly(top.id, { label: surveyInfo(top.id, top).label });
+      this.choose({ id: top.id, label: surveyInfo(top.id, top).label });
     } else if (looksLikeHips(q)) {
-      this.plugin.showOnly(q);
+      this.choose({ id: q });
     } else {
       this.ui.toast("Type a survey name, a HiPS ID such as P/2MASS/color, or an https:// URL");
     }
@@ -300,18 +334,30 @@ export class SkyPicker {
       const l = layers.find((x) => x.key === k);
       return normSurveyId(surveyInfo(l ? l.survey || l.key : k).id);
     }));
+    const where = (id) => this.plugin.whereFrom?.(id) || null;
     for (const [id, r] of this.tileEls || []) {
       const hit = role.get(id);
-      const state = failedIds.has(id) ? "failed" : !hit ? "off" : hit.i === 0 ? "base" : "blend";
+      const w = where(r.t.id);
+      const offline = w?.source === "offline";
+      const state = offline ? "offline" : failedIds.has(id) ? "failed" : !hit ? "off" : hit.i === 0 ? "base" : "blend";
       r.tile.dataset.state = state;
       r.main.setAttribute("aria-pressed", String(state === "base"));
       const badge = r.main.querySelector(".ov-skytile-badge");
       badge.textContent = state === "blend" ? `${Math.round((hit.l.opacity ?? 1) * 100)}%` : state === "failed" ? "!" : "";
-      r.add.hidden = state === "base";
+      r.add.hidden = state === "base" || offline;
+      // While a survey's own server is down: what shows instead, quietly.
+      const band = offline ? "Offline" : w?.source === "stand-in" ? `as ${w.standInShort}` : r.sub || "\u00a0";
+      if (r.band.textContent !== band) r.band.textContent = band;
+      r.main.dataset.tip = r.tip + sourceNote(w);
     }
     for (const [id, r] of this.resultEls || []) {
       const hit = role.get(id);
       r.row.dataset.state = !hit ? "off" : hit.i === 0 ? "base" : "blend";
+    }
+    // A survey found to be offline since the slider was drawn leaves it.
+    const old = this.lambdaWrap;
+    if (old?.isConnected && this.stops?.some((s) => this.plugin.isOffline?.(s.id)) && document.activeElement !== this.lambdaInput) {
+      old.replaceWith(this.wavelengthView());
     }
     if (this.lambdaInput && this.stops) {
       const pos = wavelengthPosition(layers, this.stops, st.backgroundVisible);
@@ -323,13 +369,45 @@ export class SkyPicker {
       const max = Number(this.lambdaInput.max) || 1;
       this.lambdaInput.style.setProperty("--p", `${(Number(this.lambdaInput.value) / max) * 100}%`);
     }
+    if (this.balance) {
+      const sx = layersInView(layers, st.backgroundVisible).find(isSpherex);
+      this.balance.el.hidden = !sx;
+      if (sx) this.balance.set(balanceOf(sx));
+    }
     this.renderInView();
+    // The credit names the mirrors while the surveys' own servers are down.
+    if (this.credit) {
+      const down = new Set(), via = new Set();
+      for (const l of view) {
+        const w = where(l.survey || l.key);
+        if (w && (w.source === "mirror" || w.source === "stand-in") && w.host) {
+          down.add(w.server || "server");
+          via.add(serverName(w.host));
+        }
+      }
+      const text = via.size ? `Imagery: Aladin Lite · ${[...down].join(", ")} offline, via ${[...via].join(", ")}` : CREDIT;
+      if (this.credit.textContent !== text) this.credit.textContent = text;
+      if (via.size) this.credit.title = `The ${[...down].join(", ")} is not answering, so these surveys come from copies at ${[...via].join(", ")}`;
+      else this.credit.removeAttribute("title");
+    }
     // Today's sky: Aladin imagery is the present-day sky, shown at t = 0.
     const t = v.timeline.time;
     const away = st.backgroundVisible && Math.abs(t) >= 1;
     this.hint.hidden = !away;
     if (away) this.hint.textContent = "The imagery is today's sky: it shows at t = 0 (press 0).";
   }
+}
+
+const CREDIT = "Imagery: Aladin Lite · CDS, Strasbourg";
+
+/** A tooltip line for a survey shown from a mirror or a stand-in ("" when from its own server). */
+function sourceNote(w) {
+  if (!w) return "";
+  const server = w.server || "its server";
+  if (w.source === "stand-in") return `\nShown as ${w.standIn} while the ${server} is offline`;
+  if (w.source === "mirror") return `\nFrom ${serverName(w.host)} while the ${server} is offline`;
+  if (w.source === "offline") return "\nOffline: no server for it answers";
+  return "";
 }
 
 function looksLikeHips(q) {

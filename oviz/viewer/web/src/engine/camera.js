@@ -83,17 +83,48 @@ export function poseFromEyeTarget(eye, target, fov = 45) {
   return sanitizePose(makePose({ target, distance, yaw: a.yaw, pitch: a.pitch, fov }));
 }
 
+/** A pose turned by `angle` (radians) about the z axis through the origin. */
+export function turnPose(p, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const [x, y, z] = p.target;
+  return { target: [c * x - s * y, s * x + c * y, z], distance: p.distance, yaw: p.yaw + angle, pitch: p.pitch, fov: p.fov };
+}
+
+/** A scene point in a frame turned by `angle` (the co-rotating view's coordinates). */
+export function turnPoint(q, angle) {
+  if (!q || !angle) return q;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return [c * q[0] - s * q[1], s * q[0] + c * q[1], q[2]];
+}
+
+// How near the eye's own place the log part of a flight to it runs (a part of the far distance).
+const FLIGHT_NEAR = 0.02;
+
 export function lerpPose(a, b, t, out = makePose()) {
   out.target[0] = lerp(a.target[0], b.target[0], t);
   out.target[1] = lerp(a.target[1], b.target[1], t);
   out.target[2] = lerp(a.target[2], b.target[2], t);
   // Interpolate distance logarithmically so zooms feel uniform.
-  const da = Math.max(a.distance, 1e-3), db = Math.max(b.distance, 1e-3);
-  out.distance = (a.distance <= 1e-3 && b.distance <= 1e-3) ? 0 : Math.exp(lerp(Math.log(da), Math.log(db), t));
-  if (b.distance <= 1e-3 && t >= 1) out.distance = 0;
+  const atA = a.distance <= 1e-3, atB = b.distance <= 1e-3;
+  if (atA && atB) {
+    out.distance = 0;
+  } else if (atA || atB) {
+    // A flight to or from the eye's own place (the Sun, in Sky): the log
+    // runs down to a small part of the far distance and the rest is taken
+    // off evenly, so the view keeps changing for the whole flight. A log down
+    // to nothing would spend half of it within a few pc of the Sun, where
+    // nothing in view moves any more.
+    const far = Math.max(a.distance, b.distance, 1e-3);
+    const near = Math.max(1e-3, far * FLIGHT_NEAR);
+    const u = atB ? t : 1 - t; // 0 far, 1 at the eye's place
+    out.distance = Math.max(0, Math.exp(lerp(Math.log(far), Math.log(near), u)) - near * u);
+  } else {
+    out.distance = Math.exp(lerp(Math.log(a.distance), Math.log(b.distance), t));
+  }
   out.yaw = a.yaw + angleDelta(a.yaw, b.yaw) * t;
   out.pitch = lerp(a.pitch, b.pitch, t);
-  out.fov = lerp(a.fov, b.fov, t);
+  // From one Sky gaze to another the field of view is the zoom: uniform in the log too.
+  out.fov = atA && atB && a.fov > 0 && b.fov > 0 ? Math.exp(lerp(Math.log(a.fov), Math.log(b.fov), t)) : lerp(a.fov, b.fov, t);
   return out;
 }
 
@@ -120,6 +151,15 @@ export class Camera {
     // left: the projection shifts off-axis while the pose stays put, so
     // States and links mean the same view at any padding.
     this.padding = { top: 0, right: 0, bottom: 0, left: 0 };
+    // A view's stage: fractions of the uncovered view along each edge that
+    // the view's own panels (a talk's plots) cover. The scene centres in the
+    // rest, like padding, but the controls and the text keep their places.
+    this.stage = { top: 0, right: 0, bottom: 0, left: 0 };
+    // A co-rotating view (radians about +z through the origin): the scene
+    // shows turned by this angle, so a frame that rotates with the Galaxy
+    // keeps the Galactic centre in one direction through time. The pose
+    // stays in the turned frame; eye and matrices are the scene's own.
+    this.frameAngle = 0;
     this.version = 0;
   }
 
@@ -155,10 +195,19 @@ export class Camera {
     return { top, right, bottom, left };
   }
 
-  /** The optical centre in CSS px: the middle of the uncovered view. */
+  /** Set the stage (see the constructor; edges left out keep their value). */
+  setStage(s = {}) {
+    this.stage = normalizeStage({ ...this.stage, ...(s || {}) });
+  }
+
+  /** The optical centre in CSS px: the middle of the uncovered view (of its stage, when a view has one). */
   get center() {
     const p = this.usedPadding();
-    return [(this.width + p.left - p.right) / 2, (this.height + p.top - p.bottom) / 2];
+    const s = this.stage;
+    const w = this.width - p.left - p.right, h = this.height - p.top - p.bottom;
+    const left = p.left + s.left * w, right = p.right + s.right * w;
+    const top = p.top + s.top * h, bottom = p.bottom + s.bottom * h;
+    return [(this.width + left - right) / 2, (this.height + top - bottom) / 2];
   }
 
   /**
@@ -176,11 +225,11 @@ export class Camera {
   }
 
   update(sceneRadius = 1e4) {
-    const p = this.pose;
+    const p = this.frameAngle ? turnPose(this.pose, -this.frameAngle) : this.pose;
     // Only rebuild (and bump `version`, which downstream caches key on) when
     // the pose or viewport actually changed.
     const [cx, cy] = this.center;
-    const sig = `${p.target[0]},${p.target[1]},${p.target[2]},${p.distance},${p.yaw},${p.pitch},${p.fov},${this.aspect},${this.height},${sceneRadius},${cx},${cy}`;
+    const sig = `${p.target[0]},${p.target[1]},${p.target[2]},${p.distance},${p.yaw},${p.pitch},${p.fov},${this.aspect},${this.height},${sceneRadius},${cx},${cy},${this.frameAngle}`;
     if (sig === this._sig) return false;
     this._sig = sig;
     poseEye(p, this.eye);
@@ -234,6 +283,37 @@ export class Camera {
   pixelScale(depth) {
     return (2 * depth * Math.tan((this.pose.fov * DEG) / 2)) / this.height;
   }
+}
+
+const STAGE_EDGES = ["top", "right", "bottom", "left"];
+
+/**
+ * A stage with every edge a fraction in [0, 1) and a fifth of each axis
+ * left uncovered; null and missing edges are 0.
+ */
+export function normalizeStage(s) {
+  const out = { top: 0, right: 0, bottom: 0, left: 0 };
+  if (!s || typeof s !== "object") return out;
+  for (const k of STAGE_EDGES) {
+    const v = Number(s[k]);
+    out[k] = Number.isFinite(v) ? clamp(v, 0, 0.8) : 0;
+  }
+  for (const [a, b] of [["left", "right"], ["top", "bottom"]]) {
+    const sum = out[a] + out[b];
+    if (sum > 0.8) { out[a] *= 0.8 / sum; out[b] *= 0.8 / sum; }
+  }
+  return out;
+}
+
+/** The stage a State keeps: null when the scene centres in the whole view. */
+export function stageState(s) {
+  const n = normalizeStage(s);
+  return STAGE_EDGES.some((k) => n[k] > 1e-4) ? Object.fromEntries(STAGE_EDGES.map((k) => [k, Math.round(n[k] * 1e4) / 1e4])) : null;
+}
+
+export function lerpStage(a, b, t) {
+  const x = normalizeStage(a), y = normalizeStage(b);
+  return Object.fromEntries(STAGE_EDGES.map((k) => [k, x[k] + (y[k] - x[k]) * t]));
 }
 
 /** Animate between two poses; returns a stepper object. */

@@ -7,6 +7,20 @@ import { installApi } from "./api.js";
 
 async function boot() {
   const root = document.getElementById("oviz-root");
+  // A copy made with the browser's "Save Page As" holds the interface as it
+  // was drawn (cards and buttons that no longer do anything) besides the
+  // figure, and none of the views made in it: start clean, and say so.
+  const snapshot = [...root.children].some((el) => !el.classList.contains("ov-boot"));
+  if (snapshot) {
+    root.replaceChildren();
+    root.removeAttribute("style");
+    for (const k of Object.keys(root.dataset)) delete root.dataset[k];
+    root.dataset.boot = "loading";
+    const loading = document.createElement("div");
+    loading.className = "ov-boot";
+    loading.innerHTML = '<div class="ov-boot-text">Loading figure…</div><div class="ov-boot-bar"><i></i></div>';
+    root.append(loading);
+  }
   const bootEl = root.querySelector(".ov-boot");
   const bootText = root.querySelector(".ov-boot-text");
   const bootBar = root.querySelector(".ov-boot-bar i");
@@ -55,6 +69,9 @@ async function boot() {
     timing.firstFrame = performance.now() - t0;
     const ui = mountUI(root, viewer);
     installApi(root, viewer, ui);
+    if (snapshot) {
+      ui.toast?.("This copy was saved with the browser's own Save Page command, so it has the figure but not the views made in it. Open the file saved with ⌘S instead.", { ms: 20000 });
+    }
     root.dataset.boot = "ready";
     // The loading screen dissolves while the chrome rises into place.
     root.dataset.entrance = "true";
